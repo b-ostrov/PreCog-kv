@@ -2,7 +2,7 @@
 
 ## Runtime v1.3.0
 
-These are release measurements from the patched llama.cpp reference setup. The runs used a Mac Studio M3 Ultra receiver, an M2 Ultra worker for the 122B receiver, and an NVIDIA DGX Spark GB10 for CUDA offload. Each comparison below uses its own labeled workload and baseline. [Release notes](https://github.com/b-ostrov/precog-kv/releases/tag/v1.3.0)
+These are release measurements from the patched llama.cpp reference setup. The runs used a Mac Studio M3 Ultra receiver, an M2 Ultra worker for the 122B receiver, and an NVIDIA DGX Spark GB10 for CUDA offload. Each comparison below uses its own labeled workload and baseline. [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.3.0)
 
 ### Long-input synthesis
 
@@ -26,13 +26,13 @@ The release reported 95.8% MTP acceptance after fixing sampled-candidate handlin
 
 The v1.3.0 five-task pilot measured **65.4 s** of total LLM time for Qwen4 with PreCogKV (5/5) and **89.7 s** for baseline native (4/5). The optimized native run took **66.5 s** (4/5). Qwen3.8 measured **164.5 s** with PreCogKV (4/5), **210.6 s** with optimized native (4/5), and **220.0 s** with baseline native (4/5). The [pilot figure](assets/chart_precog_v13_onspark_matlab.png) includes separate breakdowns for the Amazon and multi-site browser runs.
 
-A [post-release Qwen3.8 calibration](https://github.com/b-ostrov/precog-kv/commit/f9562606131dcbf361dfa96b842fff0b70786904) reported 5/5 on each receiver. The [turn-level timing figure](assets/chart_think_decide_exec_matlab.png) compares all five Qwen4 runs and four matched Qwen3.8 runs, with the Amazon checkpoint documented in the figure. [Qwen4 recording](assets/webvoyager_full_v3_30s.gif) · [Qwen3.8 recording](assets/webvoyager_full_v2_30s.gif)
+A [post-release Qwen3.8 calibration](https://github.com/b-ostrov/PreCog-kv/commit/f9562606131dcbf361dfa96b842fff0b70786904) reported 5/5 on each receiver. The [turn-level timing figure](assets/chart_think_decide_exec_matlab.png) compares all five Qwen4 runs and four matched Qwen3.8 runs, with the Amazon checkpoint documented in the figure. [Qwen4 recording](assets/webvoyager_full_v3_30s.gif) · [Qwen3.8 recording](assets/webvoyager_full_v2_30s.gif)
 
 Use the Mapper timings for eligible final synthesis. The hybrid agent policy uses the Gatekeeper and native or speculative execution for precision-sensitive intermediate actions. Review [the port validation checklist](docs/engine-integration.md#validate-an-exact-cache-insertion-first) when comparing Mapper quality for those turns.
 
 ## Runtime v1.2.x
 
-With v3.0 weights, the v1.2.1 runtime reported **33/35** live exact matches, equal to the native Qwen4 baseline for that run, after restoring the Mapper query suffix and gating the Mapper on `no_tool`. The preceding Mapper result was 27/35. On the 28-task slice, the same update moved the result from 23/28 to 27/28. [Release notes](https://github.com/b-ostrov/precog-kv/releases/tag/v1.2.1) · [35-task figure](assets/chart_v30_combat_slice.png)
+With v3.0 weights, the v1.2.1 runtime reported **33/35** live exact matches, equal to the native Qwen4 baseline for that run, after restoring the Mapper query suffix and gating the Mapper on `no_tool`. The preceding Mapper result was 27/35. On the 28-task slice, the same update moved the result from 23/28 to 27/28. [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.2.1) · [35-task figure](assets/chart_v30_combat_slice.png)
 
 For the v1.2.0 release's Amazon browser workload, Qwen4 with PreCogKV used 38.74 s of LLM time versus 42.66 s native. Qwen3.8 used 123.67 s versus 129.04 s native. The [Qwen4 comparison](assets/amazon_ardia_qwen4_v3_win_matlab.png) and [Qwen3.8 comparison](assets/amazon_ardia_qwen38_fixed_matlab.png) include wall-clock time, turn counts, and reasoning characters.
 

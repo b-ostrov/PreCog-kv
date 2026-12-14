@@ -13,7 +13,7 @@ If you already have a compatible llama.cpp source checkout, check a specific pat
 
 ```bash
 git -C /path/to/llama.cpp apply --check \
-  /path/to/precog-kv/patches/llama-cpp-precog-kv.patch
+  /path/to/PreCog-kv/patches/llama-cpp-precog-kv.patch
 ```
 
 Use the build flags for your engine revision and accelerator. For an already integrated build tree, the usual CMake target is `llama-server`.
@@ -21,8 +21,8 @@ Use the build flags for your engine revision and accelerator. For an already int
 ## Install the runtime and extract embeddings
 
 ```bash
-git clone --branch v1.3.0 https://github.com/b-ostrov/precog-kv.git
-cd precog-kv
+git clone --branch v1.3.0 https://github.com/b-ostrov/PreCog-kv.git
+cd PreCog-kv
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e . gguf
