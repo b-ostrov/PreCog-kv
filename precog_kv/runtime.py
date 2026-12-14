@@ -1140,14 +1140,15 @@ class PreCogKVRuntime:
         eff_last_len = len(str(messages_eff[-1].get("content", ""))) if messages_eff else 0
         stall = self._stall_level(messages_eff)
 
-        low_b = 48 if self.is_v3 else 64
-        med_b = 112 if self.is_v3 else 144
+        low_b = 48 if self.is_v3 else 128
+        med_b = 112 if self.is_v3 else 192
         high_b = 256 if self.is_v3 else 320
 
         def _pick_budget(dec_dict: dict[str, Any]) -> int:
             r_l = dec_dict["reasoning"]
             p_n = float(dec_dict.get("none_prob", 1.0 if r_l == "none" else 0.0))
-            if r_l == "none" and p_n >= 0.65:
+            p_thresh = 0.65 if self.is_v3 else 0.78
+            if r_l == "none" and p_n >= p_thresh:
                 return 0
             if r_l in ("none", "low"):
                 return low_b
