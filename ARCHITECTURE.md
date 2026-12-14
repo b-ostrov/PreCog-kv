@@ -1,6 +1,8 @@
-# PreCogKV Architecture
+# PreCogKV architecture
 
-**PreCogKV** (*Precognitive KV-Cache Injection & Latent Prefill Teleportation*) replaces text-based routing prompts and redundant large-model prefill with **direct latent KV-cache communication** between a fast 4B non-causal **Sender / Decider** (`pplx-decider-flash-v1.2`) and a large hybrid sparse-attention **Receiver / Main** (`Qwen3.8-Flash-Next Q4_K_XL`, `q8_0` KV).
+PreCogKV uses direct KV-cache communication between a small **Sender** (the Decider) and a larger **Receiver** (the Main model). The Projector writes a small virtual attention block for steering. The Mapper predicts cache rows for eligible long inputs. The gate and runtime can choose native execution or a calibrated reasoning budget where it serves the task better.
+
+The diagram and figures below describe the **original Qwen3.8 implementation** with `pplx-decider-flash-v1.2` and patched llama.cpp. Later bundles change the attention geometry, recurrent-state policy, and transport. See the [release matrix](CHANGELOG.md) for shipped versions, the [integration guide](docs/engine-integration.md) for the shared engine contract, and [model adaptation](docs/model-adaptation.md) for other architectures.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -61,7 +63,7 @@ Earlier single-bottleneck query projectors collapsed to frequent training tools 
 2. **Branch 1 — `TokenKVBase` (`102.6M` params, frozen during Stage 2):**
    - Takes `main_emb[slot_ids] * 16.0` (`[B, 16, 2560]`) + `valid_mask` through a 4-layer bidirectional transformer (`d=1024`) **plus a direct linear skip connection** (`2560 → 12 × 2 × 256` K/V + `12 × 128` Indexer).
    - Distilled directly against Main's true 12-layer pre-RoPE K/V/Indexer tensors on 2,400 × 16 random identifier sequences sampled from 38,677 vocabulary pieces (`K_cos = 0.9245`, `V_cos = 0.8624`).
-   - Frozen in Stage 2 so it can **never forget or collapse unseen zero-shot tool names**.
+   - Frozen in Stage 2 to preserve the pretrained token-to-cache mapping. Generalization is evaluated with held-out tool names.
 3. **Branch 2 — `OverrideHead` (`28.2M` params):**
    - Conditioned on `(h_base, dec_h31, scalars, valid_mask)`, predicts zero-initialized per-slot, per-layer, per-head multiplicative gains `g_k, g_v, g_i ∈ [1 - 3, 1 + 3]` and additive steering residuals `dK, dV, dIdx`.
    - Trained end-to-end with deconfounded `dec_vec` on counterfactuals and smooth `log1p(softplus(...))` margin loss for `no_tool_cf` suppression.

@@ -1,3 +1,3 @@
-"""PreCogKV: Precognitive KV-Cache Injection & Latent Prefill Teleportation for llama.cpp."""
+"""PreCogKV runtime for latent KV-cache steering and mapped prefill."""
 
-__version__ = "1.0.0"
+__version__ = "1.3.0"

@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "precog-kv"
-version = "1.2.0"
-description = "PreCogKV: Precognitive KV-Cache Injection & Latent Prefill Teleportation for llama.cpp (single-node & RDMA cluster)"
+dynamic = ["version"]
+description = "PreCogKV runtime for latent KV-cache steering and mapped prefill"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -23,6 +23,9 @@ Weights = "https://huggingface.co/B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35
 
 [project.scripts]
 precog-kv = "precog_kv.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "precog_kv.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["precog_kv*"]

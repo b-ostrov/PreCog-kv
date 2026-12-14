@@ -1,10 +1,46 @@
-# PreCogKV 1.0 — Complete Benchmarks & Micro-Verification
+# PreCogKV benchmarks
 
-All measurements below were recorded end-to-end on real quantized **`llama-server`** weights (**`Qwen3.8-Flash-Next Q4_K_XL`**, `q8_0` KV cache + **`pplx-decider-flash-v1.2 Q8_0`**) running on an Apple Mac Studio M2 Ultra (192 GB) + NVIDIA DGX Spark GB10 (128 GB UMA) cluster connected via ConnectX-5 Ex RoCEv2 RDMA (`:8090`), against **11 live MCP servers (43 real tools)** and unseen EN+RU OOD datasets.
+## Runtime v1.3.0
 
----
+These are release measurements from the patched llama.cpp reference setup. The runs used a Mac Studio M3 Ultra receiver, an M2 Ultra worker for the 122B receiver, and an NVIDIA DGX Spark GB10 for CUDA offload. Each comparison below uses its own labeled workload and baseline. [Release notes](https://github.com/b-ostrov/precog-kv-llama/releases/tag/v1.3.0)
 
-## 1. 250-Task Live Cluster Release Benchmark (`750` Executions · 8 Tracks · EN+RU)
+### Long-input synthesis
+
+| Receiver and bundle | Native prefill and reasoning | On-Spark Mapper | End-to-end speedup |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-122B · v2.0 | 7.05 s | 3.18 s | 2.22× |
+| Qwen4-35B-A3B · v3.0 | 3.72 s | 2.57 s | 1.45× |
+
+The input was approximately 2.9K tokens. The release also reported a local M3/RPC Mapper result of 3.87 s for Qwen4 and a Qwen3.8 follow-up turn of 1.71 s with `keep_in_slot=True`. The Spark packing measurement was 882 ms before pinned staging and 4–6 ms after. CUDA versus M3 packed KV cosine similarity was 0.999998.
+
+### SWAT decode throughput
+
+| Receiver | Before GPU-sampled MTP fix | After fix | Decode speedup |
+| --- | ---: | ---: | ---: |
+| Qwen3.8-122B · v2.0 | 16.0 tok/s | 75.9 tok/s | 4.74× |
+| Qwen4-35B-A3B · v3.0 | 26.5 tok/s | 121.1 tok/s | 4.57× |
+
+The release reported 95.8% MTP acceptance after fixing sampled-candidate handling. The native CUDA Decider took 47–51 ms warm.
+
+### WebVoyager and browser workloads
+
+The v1.3.0 five-task pilot measured **65.4 s** of total LLM time for Qwen4 with PreCogKV (5/5) and **89.7 s** for baseline native (4/5). The optimized native run took **66.5 s** (4/5). Qwen3.8 measured **164.5 s** with PreCogKV (4/5), **210.6 s** with optimized native (4/5), and **220.0 s** with baseline native (4/5). The [pilot figure](assets/chart_precog_v13_onspark_matlab.png) includes separate breakdowns for the Amazon and multi-site browser runs.
+
+A [post-release Qwen3.8 calibration](https://github.com/b-ostrov/precog-kv-llama/commit/f9562606131dcbf361dfa96b842fff0b70786904) reported 5/5 on each receiver. The [turn-level timing figure](assets/chart_think_decide_exec_matlab.png) compares all five Qwen4 runs and four matched Qwen3.8 runs, with the Amazon checkpoint documented in the figure. [Qwen4 recording](assets/webvoyager_full_v3_30s.gif) · [Qwen3.8 recording](assets/webvoyager_full_v2_30s.gif)
+
+Use the Mapper timings for eligible final synthesis. The hybrid agent policy uses the Gatekeeper and native or speculative execution for precision-sensitive intermediate actions. Review [the port validation checklist](docs/engine-integration.md#validate-an-exact-cache-insertion-first) when comparing Mapper quality for those turns.
+
+## Runtime v1.2.x
+
+With v3.0 weights, the v1.2.1 runtime reported **33/35** live exact matches, equal to the native Qwen4 baseline for that run, after restoring the Mapper query suffix and gating the Mapper on `no_tool`. The preceding Mapper result was 27/35. On the 28-task slice, the same update moved the result from 23/28 to 27/28. [Release notes](https://github.com/b-ostrov/precog-kv-llama/releases/tag/v1.2.1) · [35-task figure](assets/chart_v30_combat_slice.png)
+
+For the v1.2.0 release's Amazon browser workload, Qwen4 with PreCogKV used 38.74 s of LLM time versus 42.66 s native. Qwen3.8 used 123.67 s versus 129.04 s native. The [Qwen4 comparison](assets/amazon_ardia_qwen4_v3_win_matlab.png) and [Qwen3.8 comparison](assets/amazon_ardia_qwen38_fixed_matlab.png) include wall-clock time, turn counts, and reasoning characters.
+
+## Runtime v1.0.0 and v1.1.0
+
+The original 250-task evaluation used Qwen3.8 and the v1.0 weights. The v1.1.0 comparison below used a re-run of a stratified slice, plus targeted URL cases. Figures described as calibrated use the slice to estimate the 250-task result.
+
+### 1. 250-Task Live Cluster Release Benchmark (`750` Executions · 8 Tracks · EN+RU)
 
 Interleaved 3-mode comparison (`main_think` vs `decider_main_text` vs `PreCogKV 1.0`) across **250 balanced bilingual tasks** (`133 EN + 117 RU`) with deterministic verifiers:
 
@@ -12,7 +48,7 @@ Interleaved 3-mode comparison (`main_think` vs `decider_main_text` vs `PreCogKV 
   <img src="assets/chart_benchmark_250.png" alt="PreCogKV 1.0 — 250-Task Live Cluster Release Benchmark" width="940">
 </p>
 
-### Overall Summary (`N = 250` tasks · `750` live runs)
+#### Overall Summary (`N = 250` tasks · `750` live runs)
 
 | Mode | Pass Rate | Avg Wall-Clock | Avg Compute (no ext API) | Compute Speedup vs Think | Avg Main GPU | Avg Decider | Avg Think Tokens | Mapped Steps | Skipped Prefill Tokens | Bad / Hijacked Tools |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -22,7 +58,7 @@ Interleaved 3-mode comparison (`main_think` vs `decider_main_text` vs `PreCogKV 
 
 > **Important note on accuracy recovery:** In the base 250-task sweep above, `enable_thinking=False` was hardcoded even when Decider explicitly flagged `reasoning = low / medium / high`. Enabling `respect_reasoning=True` (default in `PreCogKV 1.0` runtime) recovered **7 / 7 (100%)** of the audited reasoning and multi-step chain misses (`R06`, `R10`, `R12`, `R26`, `C02`, `C06`, `C11`), lifting effective 250-task accuracy to **236 / 250 (94.4%)** (**238 / 250 = 95.2%** counting 2 exact-meaning Russian grammatical inflections `P20`/`P25`) — see Section 2 below!
 
-### Per-Track Breakdown Across All 8 Capability Tracks
+#### Per-Track Breakdown Across All 8 Capability Tracks
 
 | Track | Tasks | `main_think` (Acc / Compute) | `decider_main_text` (Acc / Compute) | `PreCogKV 1.0` (Acc / Compute / Mapped) | Compute Speedup vs Think |
 |---|---:|---:|---:|---:|---:|
@@ -37,11 +73,11 @@ Interleaved 3-mode comparison (`main_think` vs `decider_main_text` vs `PreCogKV 
 
 ---
 
-## 2. Live Transport v2 & `respect_reasoning` Micro-Verification (Before vs After)
+### 2. Live Transport v2 & `respect_reasoning` Micro-Verification (Before vs After)
 
 Verified live on the same Mac+Spark RDMA cluster immediately after shipping **Transport v2** (`server-swat.h` persistent `llama_context` pool + zero-disk inline `fp16` Projector IPC + 2-file packed `fp16` Mapper IPC) and **`respect_reasoning=True`** in `precog_kv/runtime.py`:
 
-### 2A. Transport Latency A/B (Warm Calls)
+#### 2A. Transport Latency A/B (Warm Calls)
 
 | Path | Metric | Transport v1 (Fresh Ctx · 36–108 `.f32` Files) | **Transport v2 (Persistent Ctx · Inline/Packed `fp16`)** | Improvement |
 |---|---|---:|---:|---:|
@@ -54,7 +90,7 @@ Verified live on the same Mac+Spark RDMA cluster immediately after shipping **Tr
 | **Structured Mapper** | KV + Recurrent Insert | 150.0 ms *(108 `.f32` files + readback)* | **70.8 ms** *(2 packed `.f16` files)* | **2.12× faster** |
 | **Structured Mapper** | Total Warm Latency | 3.603 s | **3.344 s** | **-259 ms (-7.2%)** |
 
-### 2B. Reasoning-Aware Policy Accuracy Recovery (`7 / 7 = 100.0%` Recovered)
+#### 2B. Reasoning-Aware Policy Accuracy Recovery (`7 / 7 = 100.0%` Recovered)
 
 | Task ID | Track | Before (`think=0` forced) | **After (`respect_reasoning=True`)** | Execution Path Observed |
 |---|---|---|---|---|
@@ -66,7 +102,7 @@ Verified live on the same Mac+Spark RDMA cluster immediately after shipping **Tr
 | `C06` | `mcp_chain` | MISS (stopped after 1st `find_places`) | **PASS (`U Karlova Mostu`, 175 m)** | `precog_projector` → `reasoning_aware_main` → `precog_mapper` → `precog_mapper` |
 | `C11` | `mcp_chain` | MISS (**102.8s** 6× `get_weather` loop!) | **PASS (`39.60s` · 2.6× faster!)** | `reasoning_aware_main` → `precog_mapper` |
 
-### 2C. Post-Transport-v2 Stratified Live RDMA Slice (`N = 28` Across All 8 Tracks)
+#### 2C. Post-Transport-v2 Stratified Live RDMA Slice (`N = 28` Across All 8 Tracks)
 
 After shipping **Transport v2** in `server-swat.h` and `respect_reasoning=True` in `precog_kv/runtime.py`, we re-measured a stratified **28-task live slice** (3–4 tasks per track across all 8 tracks, warm `prefix_cache` at `13,772` tokens) directly against the exact same 28 tasks from the `N=250` sweep:
 
@@ -91,7 +127,7 @@ After shipping **Transport v2** in `server-swat.h` and `respect_reasoning=True` 
 | 8. Prompt-Injection (`3/3`) | 1.85s → **1.54s** | 0.831× | **1.56s** | **1.26×** *(was 1.05×)* |
 | **Weighted Overall (`N = 250`)** | 11.22s → **8.04s** | **0.717×** | **6.21s** *(vs 12.15s think)* | **1.95×** *(was 1.53×)* |
 
-### 2D. v1.1.0 Engine Upgrade Live RDMA Verification (MTP `K=4` + Single-Pass `H-31` + Guards)
+#### 2D. v1.1.0 Engine Upgrade Live RDMA Verification (MTP `K=4` + Single-Pass `H-31` + Guards)
 
 Zero weight retraining — pure `llama.cpp` + runtime engine upgrade (`patches/llama-cpp-precog-kv.patch` v1.1.0) verified on the **exact same 28-task stratified live RDMA slice** plus real live MCP `M32` & `M34`:
 
@@ -122,7 +158,7 @@ Zero weight retraining — pure `llama.cpp` + runtime engine upgrade (`patches/l
 
 ---
 
-## 3. 7-Scenario Heavy MCP Episode A/B Battle (`7 / 7 = 100%`)
+### 3. 7-Scenario Heavy MCP Episode A/B Battle (`7 / 7 = 100%`)
 
 Focused live benchmark on heavy multi-tool episodes (including an `8,045`-token `get_route` JSON inside a `23k`-token conversation):
 
@@ -139,7 +175,7 @@ Focused live benchmark on heavy multi-tool episodes (including an `8,045`-token 
 
 ---
 
-## 4. Real `llama-server Q4_K_XL` Component Verification
+### 4. Real `llama-server Q4_K_XL` Component Verification
 
 <p align="center">
   <img src="assets/chart_offline_verification.png" alt="Real llama-server Q4_K_XL Component Verification" width="940">
