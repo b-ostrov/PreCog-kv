@@ -8,14 +8,9 @@ PreCogKV lets a small sender steer a larger receiver's next action or predict it
 
 ## How it works
 
-```mermaid
-flowchart TD
-    S["Sender · decision and hidden states"]
-    S --> P["Projector · virtual KV slots"]
-    S --> M["Mapper · KV for long inputs"]
-    P --> R["Receiver · replay and decode"]
-    M --> R
-```
+<p align="center">
+  <img src="assets/precog_kv_lattice.gif" alt="PreCogKV animation showing how a confident decision steers the receiver and an uncertain decision leaves room for reasoning" width="840">
+</p>
 
 The **Steering Projector** writes a small block of temporary KV slots to steer tool selection or direct answering. The **KV Mapper** predicts the receiver's cache for eligible long inputs to reduce native prefill. The **Gatekeeper** selects the route and can give the receiver a reasoning budget for turns that need native execution.
 
