@@ -35,6 +35,15 @@ The v1.3.0 release measured end-to-end latency for synthesis over a roughly 2.9K
 - **Adapt a model pair.** Inspect the receiver's cache geometry and choose a sender and alignment strategy. The guide covers Qwen and proposed ports for DeepSeek, GLM, and Inkling. [Model adaptation](docs/model-adaptation.md)
 - **Train the Projector and Mapper.** Capture teacher tensors, tune against receiver outputs, and evaluate on-policy distillation for exact tool calls. [Training workflow](docs/training.md)
 
+```mermaid
+flowchart TD
+    S["Sender · decision and hidden states"]
+    S --> P["Projector · virtual KV slots"]
+    S --> M["Mapper · KV for long inputs"]
+    P --> R["Receiver · replay and decode"]
+    M --> R
+```
+
 [Reference architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md)
 
 ## Research and license
