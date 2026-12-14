@@ -760,7 +760,7 @@ class PreCogKVRuntime:
         # run Spark Decider (reasoning head, ~0.25s) and M3 Ultra slots[0] prefill IN PARALLEL so
         # 100% of Spark Decider latency is hidden behind Main's own KV-cache prefill!
         last_tool_len = len(str(messages[-1].get("content", ""))) if (messages and messages[-1].get("role") == "tool") else 0
-        if len(messages) >= 3 and last_tool_len < 5500:
+        if len(messages) >= 5 and last_tool_len < 5500:
             recent_asst_tools = [
                 tuple(tc.get("function", {}).get("name", "") for tc in (m.get("tool_calls") or []))
                 for m in messages[-5:]
