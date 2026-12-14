@@ -53,28 +53,44 @@ def hadamard_cache_rotation(rows: np.ndarray, kind: str) -> np.ndarray:
     return (out / np.float32(np.sqrt(n))).reshape(rows.shape)
 
 
-def prepare_insert_tensors(kv24: np.ndarray, idx12: np.ndarray, begin: int) -> dict[str, np.ndarray]:
-    """Transform canonical kv24 [24, T, 512] + idx12 [12, T, 256] into cache-basis float32 dict."""
+def prepare_insert_tensors(
+    kv24: np.ndarray,
+    idx12: np.ndarray,
+    begin: int,
+    qsa_layers: list[int] | None = None,
+    use_hadamard: bool = True,
+) -> dict[str, np.ndarray]:
+    """Transform canonical kv [2*N_qsa, T, 512] + idx [N_qsa, T, 256] into cache-basis float32 dict."""
+    layers = qsa_layers if qsa_layers is not None else QSA_LAYERS
     t = kv24.shape[1]
     pos = np.arange(begin, begin + t, dtype=np.int64)
     tensors: dict[str, np.ndarray] = {}
-    for i, layer in enumerate(QSA_LAYERS):
+    for i, layer in enumerate(layers):
         k = rope_rotate_keys(kv24[2 * i].reshape(t, 2, 256).astype(np.float32), pos)
-        tensors[f"K-{layer}"] = np.ascontiguousarray(hadamard_cache_rotation(k, "K"), dtype=np.float32)
+        tensors[f"K-{layer}"] = np.ascontiguousarray(
+            hadamard_cache_rotation(k, "K") if use_hadamard else k, dtype=np.float32
+        )
         v = kv24[2 * i + 1].reshape(t, 2, 256).astype(np.float32)
-        tensors[f"V-{layer}"] = np.ascontiguousarray(hadamard_cache_rotation(v, "V"), dtype=np.float32)
+        tensors[f"V-{layer}"] = np.ascontiguousarray(
+            hadamard_cache_rotation(v, "V") if use_hadamard else v, dtype=np.float32
+        )
         tensors[f"I-{layer}"] = np.ascontiguousarray(idx12[i], dtype=np.float32)
     return tensors
 
 
-def pack_insert_buffer(tensors: dict[str, np.ndarray], dtype: str = "f16") -> bytes:
-    """Pack K/V (12 QSA layers) then I (12 indexer layers) into one contiguous binary buffer for Transport v2."""
+def pack_insert_buffer(
+    tensors: dict[str, np.ndarray],
+    dtype: str = "f16",
+    qsa_layers: list[int] | None = None,
+) -> bytes:
+    """Pack K/V (N_qsa layers) then I (N_qsa indexer layers) into one contiguous binary buffer for Transport v2."""
+    layers = qsa_layers if qsa_layers is not None else QSA_LAYERS
     np_dt = np.float16 if dtype == "f16" else np.float32
     chunks: list[bytes] = []
-    for layer in QSA_LAYERS:
+    for layer in layers:
         chunks.append(np.ascontiguousarray(tensors[f"K-{layer}"], dtype=np_dt).tobytes())
         chunks.append(np.ascontiguousarray(tensors[f"V-{layer}"], dtype=np_dt).tobytes())
-    for layer in QSA_LAYERS:
+    for layer in layers:
         chunks.append(np.ascontiguousarray(tensors[f"I-{layer}"], dtype=np_dt).tobytes())
     return b"".join(chunks)
 

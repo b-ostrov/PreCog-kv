@@ -160,6 +160,8 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
         return p_at
 
     class PreCogProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def _send_bytes(
             self,
             code: int,
@@ -170,6 +172,7 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -278,29 +281,28 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             if res.get("reasoning_content"):
                 msg["reasoning_content"] = res["reasoning_content"]
 
-            self._send_json(
-                200,
-                {
-                    "id": cmpl_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": resp_model,
-                    "choices": [{
-                        "index": 0,
-                        "message": msg,
-                        "finish_reason": "tool_calls" if res.get("calls") else "stop",
-                    }],
-                    "precog_kv": {
-                        "path": path_tag,
-                        "decider": dec,
-                        "format_gate": res.get("format_gate"),
-                        "mapped_tokens": int(res.get("mapped_tokens", 0)),
-                        "speculative": spec or None,
-                        "elapsed_seconds": round(elapsed, 3),
-                    },
+            resp_obj: dict[str, Any] = {
+                "id": cmpl_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": resp_model,
+                "choices": [{
+                    "index": 0,
+                    "message": msg,
+                    "finish_reason": "tool_calls" if res.get("calls") else "stop",
+                }],
+                "precog_kv": {
+                    "path": path_tag,
+                    "decider": dec,
+                    "format_gate": res.get("format_gate"),
+                    "mapped_tokens": int(res.get("mapped_tokens", 0)),
+                    "speculative": spec or None,
+                    "elapsed_seconds": round(elapsed, 3),
                 },
-                extra_headers={"X-SWAT-Applied": path_tag},
-            )
+            }
+            if res.get("usage"):
+                resp_obj["usage"] = res["usage"]
+            self._send_json(200, resp_obj, extra_headers={"X-SWAT-Applied": path_tag})
 
         def log_message(self, fmt: str, *args) -> None:
             pass

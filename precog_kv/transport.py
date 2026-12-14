@@ -81,9 +81,9 @@ class LlamaEndpoint:
             if not pm:
                 continue
             port = int(pm.group(1))
-            if decider_model_id in line or "decider-flash" in line:
+            if decider_model_id in line or (dec_port is None and "decider-flash" in line):
                 dec_port = port
-            elif main_model_id in line or "qwen3.8" in line.lower() or "qwen38" in line.lower():
+            elif main_model_id in line or (main_port is None and ("qwen3.8" in line.lower() or "qwen38" in line.lower() or "qwen4" in line.lower())):
                 main_port = port
         if not main_port or not dec_port:
             raise RuntimeError(f"Could not auto-discover child ports (main={main_port}, dec={dec_port})")
@@ -164,17 +164,43 @@ class LlamaEndpoint:
         temperature: float = 0.0,
     ) -> tuple[dict[str, Any], float]:
         t0 = time.monotonic()
+        # CRITICAL (llama.cpp server-decider-tools.h:359-366):
+        # Qwen3.8/Qwen4 templates render `enable_thinking` on the VERY FIRST system line — toggling it per turn
+        # invalidates 100% of slots[0]'s prefix KV cache! Always keep `enable_thinking: True` and control
+        # thinking length via `reasoning_budget_tokens` (0 = zero thinking with 100% identical prompt prefix!).
+        eff_budget = 0 if not enable_thinking else reasoning_budget
         body: dict[str, Any] = {
             "model": self.main_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+            "chat_template_kwargs": {"enable_thinking": True},
         }
         if tools:
             body["tools"] = tools
-        if enable_thinking and reasoning_budget >= 0:
-            body["reasoning_budget"] = reasoning_budget
+        if eff_budget >= 0:
+            body["reasoning_budget_tokens"] = eff_budget
+        out = self._post(f"{self.main_url}/v1/chat/completions", body, headers={"X-SWAT-Bypass": "1"})
+        return out, time.monotonic() - t0
+
+    def warm_prefill(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.0,
+    ) -> tuple[dict[str, Any], float]:
+        """Prefill new delta tokens into Main's slots[0] KV cache (max_tokens=0) so it overlaps with Spark Decider."""
+        t0 = time.monotonic()
+        body: dict[str, Any] = {
+            "model": self.main_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": 0,
+            "chat_template_kwargs": {"enable_thinking": True},
+            "reasoning_budget_tokens": 0,
+        }
+        if tools:
+            body["tools"] = tools
         out = self._post(f"{self.main_url}/v1/chat/completions", body, headers={"X-SWAT-Bypass": "1"})
         return out, time.monotonic() - t0
 

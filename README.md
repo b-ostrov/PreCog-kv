@@ -1,6 +1,6 @@
-# PreCogKV 1.0 (`precog-kv-llama`)
+# PreCogKV (`precog-kv-llama` v1.2 — v1.0 / v2.0 / v3.0)
 
-**Precognitive KV-Cache Injection & Latent Prefill Teleportation for `llama.cpp`** — runs on **both single-machine setups** (1 Mac / 1 Linux GPU) **and multi-node RPC/RDMA clusters** (e.g. Mac Studio + NVIDIA DGX Spark over ConnectX-5 RoCEv2).
+**Precognitive KV-Cache Injection, Latent Prefill Teleportation & 2-GPU Parallel Pipelining for `llama.cpp`** — runs on **both single-machine setups** (1 Mac / 1 Linux GPU) **and multi-node Dual-RDMA clusters** (e.g. Mac Studio M3 Ultra + M2 Ultra TB4 `rdma-anywhere` + NVIDIA DGX Spark GB10 MCDMA RoCEv2).
 
 <p align="center">
   <img src="assets/precog_kv_lattice.gif" alt="PreCogKV 1.0 — High-confidence premonition vs low-confidence pause and study (B&W Dot-Lattice Art)" width="840">
@@ -68,11 +68,42 @@ Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
 
 ---
 
+## What's New in `v1.2.0` (`PreCogKV v3.0` for `Qwen4-35B-A3B` + Multi-Step Agent Engine Fixes)
+
+- **`PreCogKV v3.0` (`710 MB` · 2.4× smaller · `0 GB` kNN):** Full runtime support for [`B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B`](https://huggingface.co/B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B) (`pplx-decider-flash-v1.3 → Qwen4-35B-A3B` Q8_0 + Dec 7 MTP) — **Non-Lexical Projector 3.0 (`72/72 = 100%` OOD, `0` leaks)**, **NativeMapperV3 (`102/113`, `JSON=22/22`, `TOOL=7/7`, `DENSE=23/24`, `tail=0`)**, and **zero-payload `recurrent: "gamma"`** per-head GDN scaling (`gamma[30, 32]`, `3.8 KB`).
+- **2-GPU Parallel Pipelining (`Spark Decider` || `M3 Ultra warm_prefill`):** Runs Spark Decider's fast `reasoning` head (`~0.23 s`) **simultaneously** with Main's `slots[0]` delta prefill (`max_tokens=0`), hiding **86.4%** of Decider latency behind Main's own prefill (`0` added latency!).
+- **Zero-Cache-Bust `reasoning_budget_tokens`:** Fixes two critical multi-turn engine bugs — sends `reasoning_budget_tokens` (actually enforced by `llama-server`) while keeping `enable_thinking: True` constant across turns so Qwen3.8/Qwen4's first system line never changes (**`92–96%` KV-cache hits** preserved across all turns!).
+- **`HTTP/1.1` Proxy Fix & Single-Pass `H-31` for `NIMBLE` (`pplx-decider-v4`):** Eliminates `1,040 ms` `Expect: 100-continue` stalls (`1,040 ms → 4 ms`), enables `return_h31` single-pass capture on `pplx-decider-flash-v1.3`, and fixes `/internal/swat` 2-slot `prefix_cache` for prompts `< n_batch` (`patches/llama-cpp-precog-kv-v3-qwen4.patch`).
+
+### Live Multi-Step Browser Agent Benchmarks (`Amazon.com` via Ardia CDP)
+
+Live real-browser product search, filtering, spec-table scrolling, and price audit (`NVIDIA DGX Spark` vs `Apple Mac Studio M5`) on `amazon.com`:
+
+<p align="center">
+  <img src="assets/amazon_ardia_qwen4_v3_win_preview.gif" alt="PreCogKV v3.0 — Live Amazon.com Ardia CDP Split-Screen A/B Test" width="840">
+</p>
+
+| Model & Cluster Topology | Mode | Wall-Clock | LLM Inference | Turns | `<think>` Chars | KV-Cache Hit |
+|---|---|---:|---:|---:|---:|---:|
+| **`Qwen3.8-Flash-Next 122B`** *(3-Node Dual-RDMA: M3 + M2 TB4 + Spark MCDMA)* | Vanilla `122B + MTP` | `139.77 s` | `129.04 s` | 11 | `7,852` | 91.5% |
+| | **`PreCogKV v2.0` (Fixed Engine)** | **`135.25 s`** | **`123.67 s` (`1.04×`)** | 12 | **`2,804` (`2.8×` less)** | **96.0%** |
+| **`Qwen4-35B-A3B + MTP`** *(M3 Ultra `MTL0` + Spark `Decider v1.3` MCDMA RDMA)* | Vanilla `35B + MTP` | `52.77 s` | `42.66 s` | 13 | `2,937` | 96.2% |
+| | **`PreCogKV v3.0` (2-GPU Parallel)** | **`50.62 s` (`1.04×`)** | **`38.74 s` (`1.10×`)** | **10** | **`637` (`4.6×` less)** | **92.6–99.6%** |
+
+<p align="center">
+  <img src="assets/amazon_ardia_qwen38_fixed_matlab.png" alt="Amazon.com Ardia CDP A/B: Qwen3.8 122B 3-Node Dual-RDMA vs PreCogKV v2.0" width="49%">
+  <img src="assets/amazon_ardia_qwen4_v3_win_matlab.png" alt="Amazon.com Ardia CDP A/B: Qwen4-35B + MTP vs PreCogKV v3.0 (2-GPU Parallel)" width="49%">
+</p>
+
+---
+
 ## Model Weights (HuggingFace)
 
-- **PreCogKV 1.0 Bundle (`1.72 GB`, `0 GB` kNN):** [`B-ostrov/PreCogKV-v1.0-Decider4B-Qwen38`](https://huggingface.co/B-ostrov/PreCogKV-v1.0-Decider4B-Qwen38)
-- **Sender Base Model:** [`perplexity-ai/pplx-decider-flash-v1.2`](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) (`Q8_0` GGUF)
-- **Receiver Base Model:** [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (`Q4_K_XL` GGUF, `q8_0` KV)
+| Release | HuggingFace Bundle | Sender → Receiver | Size | Key Highlights |
+|---|---|---|---:|---|
+| **`v3.0` (Latest)** | [`B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B`](https://huggingface.co/B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B) | `pplx-decider-flash-v1.3` → `Qwen4-35B-A3B` | **710&nbsp;MB** | Non-lexical Projector `72/72`, NativeMapperV3 `102/113` (`JSON 22/22`, `TOOL 7/7`, `tail=0`), zero-payload `gamma[30,32]` |
+| **`v2.0`** | [`B-ostrov/PreCogKV-v2.0-Decider4B-Qwen38`](https://huggingface.co/B-ostrov/PreCogKV-v2.0-Decider4B-Qwen38) | `pplx-decider-flash-v1.2` → `Qwen3.8-Flash-Next` | 1.72&nbsp;GB | Non-lexical Projector `72/72` (0 leaks), Universal 2K–16K Mapper (`52/55` live `Q4_K_XL`), `gamma[36,48]` |
+| **`v1.0`** | [`B-ostrov/PreCogKV-v1.0-Decider4B-Qwen38`](https://huggingface.co/B-ostrov/PreCogKV-v1.0-Decider4B-Qwen38) | `pplx-decider-flash-v1.2` → `Qwen3.8-Flash-Next` | 1.72&nbsp;GB | Initial release (`2.18×` calibrated speedup across 250 tasks) |
 
 ---
 

@@ -1,0 +1,827 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index e06bdcd2..2d930b18 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1180,6 +1180,9 @@ static common_decision_type common_decision_type_pplx(const std::string & protoc
+ }
+ 
+ static common_decision_type common_decision_type_from_string(const std::string & str) {
++    if (str == "pplx-decider-v4") {
++        return COMMON_DECISION_TYPE_NIMBLE;
++    }
+     for (const auto & pair : COMMON_DECISION_TYPE_NAMES) {
+         if (pair.second == str) {
+             return pair.first;
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 3cf21c46..cfbfcf6a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -472,6 +472,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_ATTN_Q_NORM,                            "blk.%d.attn_q_norm" },
+     { LLM_TENSOR_ATTN_K_NORM,                            "blk.%d.attn_k_norm" },
+     { LLM_TENSOR_ATTN_GATE,                              "blk.%d.attn_gate" },
++    { LLM_TENSOR_ATTN_QKV_GATE,                          "blk.%d.attn_qkv_gate" },
+     { LLM_TENSOR_FFN_POST_NORM,                          "blk.%d.post_ffw_norm" },
+     { LLM_TENSOR_FFN_POST_NORM_1,                        "blk.%d.post_ffw_norm_1" },
+     { LLM_TENSOR_FFN_POST_NORM_2,                        "blk.%d.post_ffw_norm_2" },
+@@ -523,6 +524,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_SSM_CONV1D,                             "blk.%d.ssm_conv1d" },
+     { LLM_TENSOR_SSM_DT,                                 "blk.%d.ssm_dt" },
+     { LLM_TENSOR_SSM_BETA_ALPHA,                         "blk.%d.ssm_ba" },
++    { LLM_TENSOR_SSM_BETA_ALPHA_FUSED,                   "blk.%d.ssm_beta_alpha" },
+     { LLM_TENSOR_SSM_ALPHA,                              "blk.%d.ssm_alpha" },
+     { LLM_TENSOR_SSM_IN,                                 "blk.%d.ssm_in" },
+     { LLM_TENSOR_SSM_NORM,                               "blk.%d.ssm_norm" },
+@@ -577,10 +579,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_HC_ATTN_DOWN,                           "blk.%d.hc_attn_down" },
+     { LLM_TENSOR_HC_ATTN_UP,                             "blk.%d.hc_attn_up" },
+     { LLM_TENSOR_HC_ATTN_INJECT,                         "blk.%d.hc_attn_inject" },
++    { LLM_TENSOR_HC_ATTN_DOWN_INJECT,                    "blk.%d.hc_attn_down_inject" },
+     { LLM_TENSOR_HC_FFN_NORM,                            "blk.%d.hc_ffn_norm" },
+     { LLM_TENSOR_HC_FFN_DOWN,                            "blk.%d.hc_ffn_down" },
+     { LLM_TENSOR_HC_FFN_UP,                              "blk.%d.hc_ffn_up" },
+     { LLM_TENSOR_HC_FFN_INJECT,                          "blk.%d.hc_ffn_inject" },
++    { LLM_TENSOR_HC_FFN_DOWN_INJECT,                     "blk.%d.hc_ffn_down_inject" },
+     { LLM_TENSOR_PLE_KEY,                                "blk.%d.ple_key" },
+     { LLM_TENSOR_PLE_VALUE,                              "blk.%d.ple_value" },
+     { LLM_TENSOR_PLE_NORM_KEY,                           "blk.%d.ple_norm_key" },
+@@ -804,6 +808,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_QKV,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_OUT,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_GATE,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_QKV_GATE,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_GATE,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_DOWN,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_UP,                     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+@@ -834,10 +839,12 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_HC_ATTN_DOWN,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_HC_ATTN_UP,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_HC_ATTN_INJECT,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_HC_ATTN_DOWN_INJECT,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_HC_FFN_NORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_HC_FFN_DOWN,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_HC_FFN_UP,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_HC_FFN_INJECT,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_HC_FFN_DOWN_INJECT,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_PLE_KEY,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_PLE_VALUE,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_PLE_NORM_KEY,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+@@ -877,6 +884,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_SSM_OUT,                    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_SSM_ALPHA,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_SSM_BETA_ALPHA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_SSM_BETA_ALPHA_FUSED,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_TIME_MIX_W1,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_TIME_MIX_W2,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_TIME_MIX_A1,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index af30dca3..1572d0a2 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -473,6 +473,7 @@ enum llm_tensor {
+     LLM_TENSOR_ATTN_ROT_EMBD,
+     LLM_TENSOR_ATTN_SINKS,
+     LLM_TENSOR_ATTN_GATE,
++    LLM_TENSOR_ATTN_QKV_GATE,
+     LLM_TENSOR_FFN_GATE_INP,
+     LLM_TENSOR_FFN_GATE_INP_SHEXP,
+     LLM_TENSOR_FFN_NORM,
+@@ -546,6 +547,7 @@ enum llm_tensor {
+     LLM_TENSOR_SSM_NORM,
+     LLM_TENSOR_SSM_OUT,
+     LLM_TENSOR_SSM_BETA_ALPHA,      // qwen3next
++    LLM_TENSOR_SSM_BETA_ALPHA_FUSED,// qwen3.5 fused ssm_beta_alpha
+     LLM_TENSOR_SSM_ALPHA,           // qwen3.5
+     // Kimi Linear KDA (using SSM_ prefix for consistency)
+     LLM_TENSOR_SSM_CONV1D_Q,        // kimi: Q conv1d weight
+@@ -627,10 +629,12 @@ enum llm_tensor {
+     LLM_TENSOR_HC_ATTN_DOWN,   // qwen4exp
+     LLM_TENSOR_HC_ATTN_UP,     // qwen4exp
+     LLM_TENSOR_HC_ATTN_INJECT, // qwen4exp
++    LLM_TENSOR_HC_ATTN_DOWN_INJECT, // qwen4exp fused down+inject
+     LLM_TENSOR_HC_FFN_NORM,    // qwen4exp
+     LLM_TENSOR_HC_FFN_DOWN,    // qwen4exp
+     LLM_TENSOR_HC_FFN_UP,      // qwen4exp
+     LLM_TENSOR_HC_FFN_INJECT,  // qwen4exp
++    LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp fused down+inject
+     LLM_TENSOR_PLE_KEY,        // qwen4exp
+     LLM_TENSOR_PLE_VALUE,      // qwen4exp
+     LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp
+diff --git a/src/llama-model.h b/src/llama-model.h
+index b3a3aff7..c8ddaa24 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -309,6 +309,7 @@ struct llama_layer {
+     struct ggml_tensor * wv_enc    = nullptr;
+     struct ggml_tensor * wo_enc    = nullptr;
+     struct ggml_tensor * wqkv_gate = nullptr;
++    struct ggml_tensor * wqkv_gate_fused = nullptr;
+ 
+     // relative position bias
+     struct ggml_tensor * attn_rel_b       = nullptr;
+@@ -581,11 +582,13 @@ struct llama_layer {
+     struct ggml_tensor * hc_attn_norm   = nullptr;
+     struct ggml_tensor * hc_attn_down   = nullptr;
+     struct ggml_tensor * hc_attn_up     = nullptr;
+-    struct ggml_tensor * hc_attn_inject = nullptr;
+-    struct ggml_tensor * hc_ffn_norm    = nullptr;
+-    struct ggml_tensor * hc_ffn_down    = nullptr;
+-    struct ggml_tensor * hc_ffn_up      = nullptr;
+-    struct ggml_tensor * hc_ffn_inject  = nullptr;
++    struct ggml_tensor * hc_attn_inject      = nullptr;
++    struct ggml_tensor * hc_attn_down_inject = nullptr;
++    struct ggml_tensor * hc_ffn_norm         = nullptr;
++    struct ggml_tensor * hc_ffn_down         = nullptr;
++    struct ggml_tensor * hc_ffn_up           = nullptr;
++    struct ggml_tensor * hc_ffn_inject       = nullptr;
++    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
+ 
+     struct ggml_tensor * ple_key        = nullptr;
+     struct ggml_tensor * ple_value      = nullptr;
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 6c8a2440..fecf2d50 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2297,7 +2297,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN2;
+                 clean_spaces = false;
+             } else if (
+-                    tokenizer_pre == "qwen35") {
++                    tokenizer_pre == "qwen35" ||
++                    tokenizer_pre == "qwen4") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
+             } else if (
+diff --git a/src/models/models.h b/src/models/models.h
+index d4181653..f62556b5 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2640,7 +2640,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * w_up,
+                     ggml_tensor * w_inject,
+                     ggml_tensor ** inject,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * w_down_inject = nullptr);
+ 
+         ggml_tensor * build_hc_combine(
+                     ggml_tensor * residual,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index ab98744a..140b3205 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -80,11 +80,17 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+             // Create tensors with calculated dimensions
+             layer.wqkv           = create_tensor(tn(LLM_TENSOR_ATTN_QKV,       "weight", il), { n_embd, key_dim * 2 + value_dim }, TENSOR_NOT_REQUIRED);
+             layer.wqkv_gate      = create_tensor(tn(LLM_TENSOR_ATTN_GATE,      "weight", il), { n_embd, value_dim }, TENSOR_NOT_REQUIRED);
++            if (!layer.wqkv && !layer.wqkv_gate) {
++                layer.wqkv_gate_fused = create_tensor(tn(LLM_TENSOR_ATTN_QKV_GATE, "weight", il), { n_embd, conv_dim + value_dim }, flags);
++            }
+             layer.ssm_conv1d     = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,     "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
+             layer.ssm_dt         = create_tensor(tn(LLM_TENSOR_SSM_DT,         "bias",   il), { hparams.ssm_dt_rank }, flags);
+             layer.ssm_a          = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,             il), { hparams.ssm_dt_rank }, flags);
+-            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", il), { n_embd, n_v_heads }, flags);
+-            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, flags);
++            layer.ssm_beta       = create_tensor(tn(LLM_TENSOR_SSM_BETA,       "weight", il), { n_embd, n_v_heads }, TENSOR_NOT_REQUIRED);
++            layer.ssm_alpha      = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,      "weight", il), { n_embd, n_v_heads }, TENSOR_NOT_REQUIRED);
++            if (!layer.ssm_beta && !layer.ssm_alpha) {
++                layer.ssm_beta_alpha = create_tensor(tn(LLM_TENSOR_SSM_BETA_ALPHA_FUSED, "weight", il), { n_embd, n_v_heads * 2 }, flags);
++            }
+             layer.ssm_norm       = create_tensor(tn(LLM_TENSOR_SSM_NORM,       "weight", il), { head_v_dim }, flags);
+             layer.ssm_out        = create_tensor(tn(LLM_TENSOR_SSM_OUT,        "weight", il), { value_dim, n_embd }, flags);
+         }
+@@ -244,6 +250,19 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
+     const int64_t n_seqs       = ubatch.n_seqs;
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+ 
++    if (model.layers[il].wqkv_gate_fused) {
++        const int64_t key_dim   = hparams.ssm_n_group * hparams.ssm_d_state;
++        const int64_t value_dim = hparams.ssm_d_inner;
++        const int64_t conv_dim  = key_dim * 2 + value_dim;
++        ggml_tensor * fused = build_lora_mm(model.layers[il].wqkv_gate_fused, input);
++        ggml_tensor * qkv_mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, fused, conv_dim, n_seq_tokens * n_seqs, fused->nb[1], 0));
++        qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, conv_dim, n_seq_tokens, n_seqs);
++        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
++        ggml_tensor * z = ggml_cont(ctx0, ggml_view_2d(ctx0, fused, value_dim, n_seq_tokens * n_seqs, fused->nb[1], conv_dim * fused->nb[0]));
++        cb(z, "z", il);
++        return { qkv_mixed, z };
++    }
++
+     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+@@ -369,14 +388,22 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     ggml_tensor * qkv_mixed = qkvz.first;
+     ggml_tensor * z         = qkvz.second;
+ 
+-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
++    ggml_tensor * beta  = nullptr;
++    ggml_tensor * alpha = nullptr;
++    if (model.layers[il].ssm_beta_alpha) {
++        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha, cur);
++        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], 0));
++        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], num_v_heads * ba->nb[0]));
++    } else {
++        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
++        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
++    }
+     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+     cb(beta, "beta", il);
+ 
+     beta = ggml_sigmoid(ctx0, beta);
+     cb(beta, "beta_sigmoid", il);
+ 
+-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+     cb(alpha, "alpha", il);
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e146f70c..a713c868 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -231,13 +231,19 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+ 
+         // two HC modules per layer: before the token mixer, before the MoE
+         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+-        layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", il), { hc_dim, hc_lr }, flags);
++        layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", il), { hc_dim, hc_lr }, flags | TENSOR_NOT_REQUIRED);
+         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags);
+-        layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", il), { hc_dim, hc }, flags);
++        layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", il), { hc_dim, hc }, flags | TENSOR_NOT_REQUIRED);
++        if (!layer.hc_attn_down && !layer.hc_attn_inject) {
++            layer.hc_attn_down_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN_INJECT, "weight", il), { hc_dim, hc_lr + hc }, flags);
++        }
+         layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+-        layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", il), { hc_dim, hc_lr }, flags);
++        layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", il), { hc_dim, hc_lr }, flags | TENSOR_NOT_REQUIRED);
+         layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, flags);
+-        layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", il), { hc_dim, hc }, flags);
++        layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", il), { hc_dim, hc }, flags | TENSOR_NOT_REQUIRED);
++        if (!layer.hc_ffn_down && !layer.hc_ffn_inject) {
++            layer.hc_ffn_down_inject = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN_INJECT, "weight", il), { hc_dim, hc_lr + hc }, flags);
++        }
+ 
+         if (!hparams.is_recr(il)) {
+             // full attention: wq holds [q|gate] interleaved per head
+@@ -253,13 +259,19 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, flags);
+             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, flags);
+         } else {
+-            layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, flags);
+-            layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, flags);
++            layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, flags | TENSOR_NOT_REQUIRED);
++            layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, flags | TENSOR_NOT_REQUIRED);
++            if (!layer.wqkv && !layer.wqkv_gate) {
++                layer.wqkv_gate_fused = create_tensor(tn(LLM_TENSOR_ATTN_QKV_GATE, "weight", il), { n_embd, conv_dim + value_dim }, flags);
++            }
+             layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
+             layer.ssm_dt     = create_tensor(tn(LLM_TENSOR_SSM_DT,     "bias",   il), { hparams.ssm_dt_rank }, flags);
+             layer.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,         il), { hparams.ssm_dt_rank }, flags);
+-            layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,   "weight", il), { n_embd, n_v_heads }, flags);
+-            layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", il), { n_embd, n_v_heads }, flags);
++            layer.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,   "weight", il), { n_embd, n_v_heads }, flags | TENSOR_NOT_REQUIRED);
++            layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", il), { n_embd, n_v_heads }, flags | TENSOR_NOT_REQUIRED);
++            if (!layer.ssm_beta && !layer.ssm_alpha) {
++                layer.ssm_beta_alpha = create_tensor(tn(LLM_TENSOR_SSM_BETA_ALPHA_FUSED, "weight", il), { n_embd, n_v_heads * 2 }, flags);
++            }
+             layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, flags);
+             layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, flags);
+         }
+@@ -318,8 +330,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+         ggml_tensor *  w_up,
+         ggml_tensor *  w_inject,
+         ggml_tensor ** inject,
+-        int            il) {
++        int            il,
++        ggml_tensor *  w_down_inject) {
+     const int64_t hc     = hparams.dsv4_hc_mult;
++    const int64_t hc_lr  = hparams.hc_low_rank;
+     const int64_t hc_dim = hc * n_embd;
+     const int64_t nt     = x->ne[2];
+ 
+@@ -329,7 +343,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+     cb(xn, "hc_norm", il);
+ 
+-    ggml_tensor * lo = build_lora_mm(w_down, xn);
++    ggml_tensor * lo = nullptr;
++    ggml_tensor * di_fused = nullptr;
++    if (w_down_inject && !w_down) {
++        di_fused = build_lora_mm(w_down_inject, xn);
++        lo = ggml_cont(ctx0, ggml_view_2d(ctx0, di_fused, hc_lr, nt, di_fused->nb[1], 0));
++    } else {
++        lo = build_lora_mm(w_down, xn);
++    }
+     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
+     ggml_tensor * gate = build_lora_mm(w_up, lo);
+     cb(gate, "hc_gate", il);
+@@ -360,7 +381,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+     cb(mixed, "hc_mixed", il);
+ 
+     if (inject) {
+-        *inject = build_lora_mm(w_inject, xn);
++        if (di_fused) {
++            *inject = ggml_cont(ctx0, ggml_view_2d(ctx0, di_fused, hc, nt, di_fused->nb[1], hc_lr * di_fused->nb[0]));
++        } else {
++            *inject = build_lora_mm(w_inject, xn);
++        }
+         cb(*inject, "hc_inject", il);
+     }
+ 
+@@ -460,7 +485,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+                 model.layers[il].hc_attn_down,
+                 model.layers[il].hc_attn_up,
+                 model.layers[il].hc_attn_inject,
+-                &inject, il);
++                &inject, il, model.layers[il].hc_attn_down_inject);
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+@@ -487,7 +512,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+                 model.layers[il].hc_ffn_down,
+                 model.layers[il].hc_ffn_up,
+                 model.layers[il].hc_ffn_inject,
+-                &inject, il);
++                &inject, il, model.layers[il].hc_ffn_down_inject);
+ 
+         cur = build_layer_ffn(cur, il);
+         cb(cur, "ffn_out", il);
+@@ -589,11 +614,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
+     cb(res_hc, "mtp_eh_proj", il);
+ 
+     ggml_tensor * inject = nullptr;
+-    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);
++    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il, layer.hc_attn_down_inject);
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
+     res_hc = build_hc_combine(res_hc, cur, inject, il);
+ 
+-    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);
++    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il, layer.hc_ffn_down_inject);
+     cur    = build_layer_ffn(cur, il);
+     res_hc = build_hc_combine(res_hc, cur, inject, il);
+ 
+@@ -623,6 +648,19 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+     const int64_t n_seqs       = ubatch.n_seqs;
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+ 
++    if (model.layers[il].wqkv_gate_fused) {
++        const int64_t key_dim   = hparams.ssm_n_group * hparams.ssm_d_state;
++        const int64_t value_dim = hparams.ssm_d_inner;
++        const int64_t conv_dim  = key_dim * 2 + value_dim;
++        ggml_tensor * fused = build_lora_mm(model.layers[il].wqkv_gate_fused, input);
++        ggml_tensor * qkv_mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, fused, conv_dim, n_seq_tokens * n_seqs, fused->nb[1], 0));
++        qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, conv_dim, n_seq_tokens, n_seqs);
++        cb(qkv_mixed, "linear_attn_qkv_mixed", il);
++        ggml_tensor * z = ggml_cont(ctx0, ggml_view_2d(ctx0, fused, value_dim, n_seq_tokens * n_seqs, fused->nb[1], conv_dim * fused->nb[0]));
++        cb(z, "z", il);
++        return { qkv_mixed, z };
++    }
++
+     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+@@ -1039,14 +1077,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     ggml_tensor * qkv_mixed = qkvz.first;
+     ggml_tensor * z         = qkvz.second;
+ 
+-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
++    ggml_tensor * beta  = nullptr;
++    ggml_tensor * alpha = nullptr;
++    if (model.layers[il].ssm_beta_alpha) {
++        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha, cur);
++        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], 0));
++        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, n_seq_tokens * n_seqs, ba->nb[1], num_v_heads * ba->nb[0]));
++    } else {
++        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
++        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
++    }
+     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+     cb(beta, "beta", il);
+ 
+     beta = ggml_sigmoid(ctx0, beta);
+     cb(beta, "beta_sigmoid", il);
+ 
+-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+     cb(alpha, "alpha", il);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f42369ad..a2249c2b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -29,6 +29,9 @@
+ #include <random>
+ #include <utility>
+ #include <fstream>
++#include <set>
++#include "server-swat.h"
++#include <cpp-httplib/httplib.h>
+ 
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+@@ -1329,7 +1332,15 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
+-        llama_init = common_init_from_params(params_base);
++    if (params_base.cb_eval == nullptr && !params_base.model.path.empty()) {
++        const auto dec_type = common_get_decision_type(params_base.model.path);
++        if (dec_type == COMMON_DECISION_TYPE_PPLX || dec_type == COMMON_DECISION_TYPE_NIMBLE) {
++            params_base.cb_eval = swat_experiment::decision_h31_cb;
++            params_base.cb_eval_user_data = &swat_experiment::decision_h31_state();
++        }
++    }
++
++    llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+         ctx_tgt   = llama_init->context();
+@@ -2616,6 +2627,13 @@ private:
+             }
+         }
+ 
++        if (decision.return_h31) {
++            auto & dh = swat_experiment::decision_h31_state();
++            if (!dh.vec.empty()) {
++                res->h31 = std::move(dh.vec);
++            }
++        }
++
+         SLT_DBG(slot, "%s", "sending decision result\n");
+ 
+         queue_results.send(std::move(res));
+@@ -2807,6 +2825,19 @@ private:
+         }
+ 
+         switch (task.type) {
++            case SERVER_TASK_TYPE_SWAT:
++                try {
++                    auto result = std::make_unique<server_task_result_slots>();
++                    result->id = task.id;
++                    result->slots_data = swat_experiment::run(model_tgt, model_dft, params_base, task.swat_request);
++                    queue_results.send(std::move(result));
++                } catch (const std::exception & e) {
++                    auto result = std::make_unique<server_task_result_error>();
++                    result->id = task.id;
++                    result->err_msg = e.what();
++                    queue_results.send(std::move(result));
++                }
++                break;
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
+             case SERVER_TASK_TYPE_EMBEDDING:
+@@ -4870,6 +4901,19 @@ private:
+             has_output |= batch.tokens[i].output;
+         }
+ 
++        // PreCogKV P1: arm single-pass l_out-31 capture only when a decision task in this batch requested it
++        auto & dh_cap = swat_experiment::decision_h31_state();
++        dh_cap.active = false;
++        dh_cap.vec.clear();
++        for (const auto & slot : slots) {
++            if (slot.is_processing() && slot.task && slot.task->type == SERVER_TASK_TYPE_DECISION &&
++                slot.task->decision.return_h31 && slot.i_batch >= off && slot.i_batch < off + batch.view.size()) {
++                dh_cap.active = true;
++                dh_cap.row = slot.task->decision.h31_pos;
++                break;
++            }
++        }
++
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+@@ -4880,6 +4924,7 @@ private:
+                 llama_synchronize(ctx_tgt);
+             }
+         });
++        dh_cap.active = false;
+         g_spec_prof.t_target += ggml_time_us() - t_tgt0;
+ 
+         if (ret != 0) {
+@@ -6157,6 +6202,55 @@ void server_routes::init_routes() {
+ 
+     this->post_chat_completions = [this](const server_http_req & req) {
+         auto res = create_response();
++        bool swat_bypass = false;
++        for (const auto & h : req.headers) {
++            auto k = h.first;
++            std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return std::tolower(c); });
++            if (k == "x-swat-bypass" && h.second == "1") { swat_bypass = true; break; }
++        }
++        const auto swat_root = swat_experiment::root_dir();
++        if (!swat_bypass && !swat_root.empty()) {
++            try {
++                std::ifstream input(swat_root + "/.authorization.json");
++                const std::string text((std::istreambuf_iterator<char>(input)), {});
++                const auto config = json::parse(text);
++                const auto alias = config.value("ui_model", std::string());
++                int ui_port = config.value("ui_port", 18096);
++                const bool fail_open = config.value("ui_fail_open", true);
++                bool route_matched = (!alias.empty() && params.model_alias.count(alias));
++                if (!route_matched && config.contains("ui_routes") && config.at("ui_routes").is_object()) {
++                    for (const auto & [route_alias, route_port] : config.at("ui_routes").items()) {
++                        if (params.model_alias.count(route_alias) && route_port.is_number_integer()) {
++                            ui_port = route_port.get<int>();
++                            route_matched = true;
++                            break;
++                        }
++                    }
++                }
++                if (config.value("ui_enabled", false) && route_matched) {
++                    httplib::Client client("127.0.0.1", ui_port);
++                    client.set_connection_timeout(3, 0);
++                    client.set_read_timeout(600, 0);
++                    const httplib::Headers headers = {{"X-SWAT-Token", config.at("token").get<std::string>()}};
++                    const auto reply = client.Post("/v1/chat/completions", headers, req.body, "application/json");
++                    if (reply && reply->status >= 200 && reply->status < 500) {
++                        res->status = reply->status;
++                        res->content_type = reply->get_header_value("Content-Type");
++                        res->data = reply->body;
++                        const auto applied = reply->get_header_value("X-SWAT-Applied");
++                        if (!applied.empty()) res->headers["X-SWAT-Applied"] = applied;
++                        return res;
++                    }
++                    if (!fail_open) {
++                        res->error(format_error_response("SWAT UI bridge is unavailable; no unpatched response was generated", ERROR_TYPE_SERVER));
++                        return res;
++                    }
++                    SRV_WRN("%s", "PreCogKV UI bridge unavailable; failing open to native /v1/chat/completions\n");
++                }
++            } catch (const std::exception & e) {
++                SRV_WRN("PreCogKV UI bridge hook error (%s); failing open\n", e.what());
++            }
++        }
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
+         json body_parsed = oaicompat_chat_params_parse(
+@@ -6452,6 +6546,36 @@ void server_routes::init_routes() {
+         return res;
+     };
+ 
++    this->post_swat = [this](const server_http_req & req) {
++        auto res = create_response();
++        if (!swat_experiment::authorized(req)) {
++            res->error(format_error_response("SWAT experiment is disabled", ERROR_TYPE_NOT_SUPPORTED));
++            return res;
++        }
++        const auto swat_body = json::parse(req.body);
++        if (swat_body.value("op", std::string()) == "parse_chat" || swat_body.value("op", std::string()) == "prepare_chat") {
++            std::vector<raw_buffer> files;
++            auto chat_body = swat_body.at("chat");
++            auto data = oaicompat_chat_params_parse(chat_body, meta->chat_params, files);
++            if (swat_body.value("op", std::string()) == "prepare_chat") { res->ok(data); return res; }
++            auto parsed_params = server_schema::eval_llama_cmpl_schema(
++                ctx_server.vocab, params, meta->logit_bias_eog, data);
++            auto message = common_chat_parse(swat_body.at("text").get<std::string>(), false, parsed_params.chat_parser_params);
++            res->ok({{"message", message.to_json_oaicompat()}});
++            return res;
++        }
++        server_task task(SERVER_TASK_TYPE_SWAT);
++        task.id = res->rd.get_new_id();
++        task.swat_request = json::parse(req.body);
++        std::vector<server_task> tasks;
++        tasks.push_back(std::move(task));
++        res->rd.post_tasks(std::move(tasks));
++        auto results = res->rd.wait_for_all(req.should_stop);
++        if (results.error) res->error(results.error->to_json());
++        else if (!results.is_terminated && !results.results.empty()) res->ok(results.results[0]->to_json());
++        return res;
++    };
++
+     this->post_systemone = [this](const server_http_req & req) {
+         auto res = create_response();
+         const auto & decision = ctx_server.decision;
+@@ -6462,6 +6586,18 @@ void server_routes::init_routes() {
+ 
+         const json body = json::parse(req.body);
+         const auto questions = decision.parse_questions(body);
++        const bool return_h31 = body.value("return_h31", false);
++        const std::string h31_mode = body.value("h31_mode", std::string("state_end"));
++        const bool binary_choice = req.get_param("binary", "0") == "1";
++        const bool binary_compact = req.get_param("binary", "0") == "2";
++        if (binary_choice && (questions.size() != 1 || questions[0].type != SERVER_DECISION_QUESTION_CHOICE)) {
++            res->error(format_error_response("binary decisions require one choice question", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        if (binary_compact && questions.size() > 255) {
++            res->error(format_error_response("compact decisions support at most 255 questions", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
+ 
+         std::vector<raw_buffer> files;
+         const json state = decision.parse_state(body, files);
+@@ -6478,6 +6614,12 @@ void server_routes::init_routes() {
+                 server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                 task.id = rd.get_new_id();
+                 decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
++                if (return_h31) {
++                    task.decision.return_h31 = true;
++                    if (h31_mode == "last") {
++                        task.decision.h31_pos = -1;
++                    }
++                }
+                 tasks.push_back(std::move(task));
+             } else {
+                 for (const auto & question : questions) {
+@@ -6505,6 +6647,11 @@ void server_routes::init_routes() {
+         }
+ 
+         json answers = json::object();
++        std::string compact;
++        if (binary_compact) {
++            compact.push_back(2);
++            compact.push_back(static_cast<char>(questions.size()));
++        }
+         int32_t n_tokens = 0;
+         size_t i_result = 0;
+         size_t i_score  = 0;
+@@ -6524,20 +6671,72 @@ void server_routes::init_routes() {
+                 scores.push_back(result->scores);
+                 n_tokens += result->n_tokens;
+             }
++            if (binary_choice) {
++                const uint8_t index = decision.input_choice_index(question, body.at("questions").at(question.id), decision.select_choice_index(question, scores, 0.7));
++                res->content_type = "application/octet-stream";
++                res->status = 200;
++                res->data.assign(1, static_cast<char>(index));
++                return res;
++            }
++            if (binary_compact) {
++                decision.append_compact_answer(compact, question, body.at("questions").at(question.id), scores);
++                continue;
++            }
+             answers[question.id] = decision.format_answer(question, scores);
+         }
+ 
+-        res->ok(json{
++        if (binary_compact) {
++            res->content_type = "application/octet-stream";
++            res->status = 200;
++            res->data = std::move(compact);
++            return res;
++        }
++
++        json out = {
+             {"model",   meta->model_name},
+             {"answers", answers},
+             {"usage",   {
+                 {"input_tokens",  n_tokens},
+                 {"output_tokens", 0},
+             }},
+-        });
++        };
++        if (return_h31 && decision.is_joint() && !all_results.results.empty()) {
++            auto * r0 = dynamic_cast<server_task_result_decision *>(all_results.results[0].get());
++            if (r0 && !r0->h31.empty()) {
++                out["h31_b64"] = swat_experiment::b64_encode(
++                    reinterpret_cast<const uint8_t *>(r0->h31.data()),
++                    r0->h31.size() * sizeof(float));
++            }
++        }
++        res->ok(out);
+         return res;
+     };
+ 
++    this->post_decision_effort = [this](const server_http_req & req) -> server_http_res_ptr {
++        if (req.body.empty() || req.body.size() > 8192) {
++            auto res = create_response();
++            res->error(format_error_response("decision state must contain 1 to 8192 bytes", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++        const json body = {
++            {"state", req.body},
++            {"questions", {{"effort", {
++                {"type", "choice"},
++                {"instructions", "Какой минимальный уровень рассуждения нужен рабочей модели, чтобы выполнить задачу надёжно? Учитывай зависимые шаги, неоднозначность и проверку результата."},
++                {"criteria", {
++                    {"low", "Простой ответ, краткий поиск или одно понятное действие"},
++                    {"medium", "Несколько последовательных шагов, нужно проверить промежуточный результат"},
++                    {"high", "Сложная диагностика, проектирование, отладка или анализ нескольких причин"},
++                }},
++            }}}},
++        };
++        auto params_binary = req.params;
++        params_binary["binary"] = "1";
++        const std::string body_json = safe_json_to_str(body);
++        server_http_req req_binary{params_binary, req.headers, req.path, req.query_string, body_json, {}, req.should_stop};
++        return post_systemone(req_binary);
++    };
++
+     this->get_lora_adapters = [this](const server_http_req & req) {
+         auto res = create_response();
+ 
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index 79db40a3..b01e7a30 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <regex>
+ #include <stdexcept>
+ 
+@@ -727,6 +728,9 @@ void server_decision_context::fill_task_joint(
+             if (i_question >= questions.size()) {
+                 throw invalid;
+             }
++            if (i_question == 0 && !task.tokens.empty()) {
++                task.decision.h31_pos = (int32_t) task.tokens.size() - 1;
++            }
+             switch (questions[i_question++].type) {
+                 case SERVER_DECISION_QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
+                 case SERVER_DECISION_QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
+@@ -779,6 +783,9 @@ void server_decision_context::fill_task_pplx(
+     };
+ 
+     std::string body = "State:\n" + text(state);
++    const std::string state_prefix = std::string("<|im_start|>system\n") + PPLX_SYSTEM_PROMPT + "<|im_end|>\n<|im_start|>user\n" + body;
++    const llama_tokens state_tokens = common_tokenize(vocab, state_prefix, false, true);
++    task.decision.h31_pos = state_tokens.empty() ? -1 : (int32_t) state_tokens.size() - 1;
+     for (size_t qi = 0; qi < questions.size(); qi++) {
+         const auto & question = questions[qi];
+         const json instructions = question.instructions.is_null() ? json(PPLX_DEFAULT_INSTRUCTIONS) : question.instructions;
+@@ -869,7 +876,7 @@ static double decision_confidence_score(const std::vector<double> & probs) {
+     return std::max(0.0, 1.0 - dist / dist_uniform);
+ }
+ 
+-json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
++std::vector<double> server_decision_context::get_probabilities(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
+     const size_t n = n_outputs(question);
+     if (scores.size() != n_variants(question)) {
+         throw std::runtime_error("decision result does not match the number of variants");
+@@ -900,6 +907,73 @@ json server_decision_context::format_answer(const server_decision_question & que
+         }
+     }
+ 
++    return probs;
++}
++
++uint8_t server_decision_context::select_choice_index(const server_decision_question & question, const std::vector<std::vector<float>> & scores, double min_probability) const {
++    if (question.type != SERVER_DECISION_QUESTION_CHOICE || question.options.empty() || question.options.size() > 255 || !std::isfinite(min_probability) || min_probability < 0.0 || min_probability > 1.0) {
++        throw std::invalid_argument("invalid binary choice request");
++    }
++    const auto probs = get_probabilities(question, scores);
++    const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
++    return probs[best] >= min_probability ? (uint8_t) best : 255;
++}
++
++uint8_t server_decision_context::input_choice_index(const server_decision_question & question, const json & input_question, uint8_t model_index) const {
++    if (model_index == 255) {
++        return 255;
++    }
++    const std::string & selected = question.options.at(model_index).key;
++    uint8_t index = 0;
++    for (const auto & [key, value] : input_question.at("criteria").items()) {
++        (void) value;
++        if (key == selected) {
++            return index;
++        }
++        index++;
++    }
++    throw std::runtime_error("decision choice is missing from input criteria");
++}
++
++void server_decision_context::append_compact_answer(std::string & out, const server_decision_question & question, const json & input_question, const std::vector<std::vector<float>> & scores) const {
++    static_assert(sizeof(double) == sizeof(uint64_t), "compact decisions require 64-bit doubles");
++    const auto probs = get_probabilities(question, scores);
++    double value = 0.0;
++    if (question.type == SERVER_DECISION_QUESTION_CHOICE) {
++        const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
++        out.push_back(1);
++        out.push_back(static_cast<char>(input_choice_index(question, input_question, static_cast<uint8_t>(best))));
++        value = probs[best];
++    } else if (question.type == SERVER_DECISION_QUESTION_NOUL) {
++        out.push_back(2);
++        if (type == COMMON_DECISION_TYPE_LEV) {
++            for (size_t i = 0; i < probs.size(); i++) {
++                value += probs[i] * i / (probs.size() - 1);
++            }
++        } else {
++            for (size_t i = 0; i < probs.size(); i++) {
++                if (question.options[i].key == "true") {
++                    value = probs[i];
++                    break;
++                }
++            }
++        }
++    } else {
++        out.push_back(3);
++        for (size_t i = 0; i < probs.size(); i++) {
++            value += i * probs[i];
++        }
++    }
++    uint64_t bits;
++    std::memcpy(&bits, &value, sizeof(bits));
++    for (int i = 0; i < 8; i++) {
++        out.push_back(static_cast<char>(bits >> (i * 8)));
++    }
++}
++
++json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores) const {
++    const size_t n = n_outputs(question);
++    const auto probs = get_probabilities(question, scores);
+     json answer = json{{"type", decision_question_type_name(question.type)}};
+ 
+     if (question.type == SERVER_DECISION_QUESTION_NOUL) {
