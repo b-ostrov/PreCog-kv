@@ -16,7 +16,7 @@ The **Steering Projector** writes a small block of temporary KV slots to steer t
 
 ## Run the reference implementation
 
-Use the [llama.cpp setup guide](docs/llama-cpp.md) with a compatible patched engine build. The [release matrix](CHANGELOG.md) links runtime tags, engine patches, and Hugging Face bundles. Runtime [v1.3.0](https://github.com/b-ostrov/precog-kv-llama/releases/tag/v1.3.0) was benchmarked with **v2.0** weights for Qwen3.8 and **v3.0** weights for Qwen4.
+Use the [llama.cpp setup guide](docs/llama-cpp.md) with a compatible patched engine build. The [release matrix](CHANGELOG.md) links runtime tags, engine patches, and Hugging Face bundles. Runtime [v1.3.0](https://github.com/b-ostrov/precog-kv/releases/tag/v1.3.0) was benchmarked with **v2.0** weights for Qwen3.8 and **v3.0** weights for Qwen4.
 
 ## Reported results
 
@@ -54,7 +54,7 @@ PreCogKV builds on work on direct model-to-model communication through KV caches
 @misc{precogkv2026,
   title = {PreCogKV: Precognitive KV-Cache Injection and Latent Prefill Teleportation},
   year  = {2026},
-  url   = {https://github.com/b-ostrov/precog-kv-llama}
+  url   = {https://github.com/b-ostrov/precog-kv}
 }
 ```
 

@@ -17,8 +17,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/b-ostrov/precog-kv-llama"
-Repository = "https://github.com/b-ostrov/precog-kv-llama"
+Homepage = "https://github.com/b-ostrov/precog-kv"
+Repository = "https://github.com/b-ostrov/precog-kv"
 Weights = "https://huggingface.co/B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B"
 
 [project.scripts]
