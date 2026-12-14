@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
 import shutil
 import time
@@ -177,6 +178,8 @@ class PreCogKVRuntime:
         h31_mode: str = "state_end",
         use_speculative: bool = True,
         decider_include_question: bool = True,
+        parallel_turn1: bool | None = None,
+        fast_bypass_chars: int = 1500,
     ):
         self.ep = endpoint
         self.bundle = load_precog_bundle(bundle_dir, device=device)
@@ -200,14 +203,23 @@ class PreCogKVRuntime:
         self.placeholder = "<|im_end|>" * self.k_slots
         self.confidence_threshold = confidence_threshold
         self.respect_reasoning = respect_reasoning
-        self.mapper_tail = 0 if self.is_v3 else mapper_tail
+        self.mapper_tail = int(os.environ.get("PRECOG_V3_MAPPER_TAIL", "0")) if self.is_v3 else mapper_tail
         self.n_ctx_pinned = n_ctx_pinned
         self.use_transport_v2 = use_transport_v2
         self.use_single_pass_h31 = use_single_pass_h31
         self.h31_mode = h31_mode
         self.use_speculative = use_speculative
+        env_par1 = os.environ.get("PRECOG_PARALLEL_TURN1")
+        self.parallel_turn1 = (
+            (env_par1.strip().lower() not in ("0", "false", "no", "off"))
+            if (parallel_turn1 is None and env_par1 is not None)
+            else (True if parallel_turn1 is None else bool(parallel_turn1))
+        )
+        self.fast_bypass_chars = fast_bypass_chars
         self._native_cached_tokens: int = 0
         self._swat_rolling_tokens: int = 0
+        self._slot_tok_cache: dict[tuple[int, str, str], tuple[list[int], list[float]]] = {}
+        self._hdr_tok_len_cache: dict[str, int] = {}
         self._par_pool = ThreadPoolExecutor(max_workers=2)
         # Pre-pack recurrent constants once in RAM for zero-overhead Mapper Transport v2 (v1/v2 only; v3 uses gamma_only)
         self._packed_recr_f16: bytes | None = (
@@ -362,9 +374,11 @@ class PreCogKVRuntime:
         """Teleport a large structured tool payload directly into Main's KV cache (0 GB kNN)."""
         t0 = time.monotonic()
         if self.is_v3:
-            # PreCogKV v3 (Qwen4-35B): exact parity with Stage 2 training — keep real multi-turn messages as-is,
-            # teleport 100% of tool output tokens (tail=0), apply per-head gamma[30,32] via zero-payload "gamma" mode!
-            msgs_m = list(messages)
+            # PreCogKV v3 (Qwen4-35B): exact parity with Stage 2/3 training — append the concise question
+            # suffix AFTER the injected tool output so QSA + Lightning Indexer queries carry the lookup key!
+            msgs_m = list(messages) + [
+                dict(role="user", content=f"Using only the tool output above, answer concisely: {user_goal}")
+            ]
             chat: dict[str, Any] = dict(messages=msgs_m, temperature=0, chat_template_kwargs=dict(enable_thinking=False))
             if tools:
                 chat["tools"] = tools
@@ -372,7 +386,8 @@ class PreCogKVRuntime:
             full_toks = self.ep.tokenize("main", prep["prompt"])
             doc_toks = self.ep.tokenize("main", tool_text)
             begin, _, cnt = align_subsequence(full_toks, doc_toks)
-            if begin < 0 or cnt < 32 or cnt > 4096:
+            cnt_map = cnt - self.mapper_tail
+            if begin < 0 or cnt_map < 32 or cnt > 4096:
                 return None
 
             # 1. Decider v1.3 8-layer extraction on raw doc_text (+ optional Question suffix)
@@ -422,7 +437,7 @@ class PreCogKVRuntime:
                 self._sync()
             s_map = time.monotonic() - t_mp0
 
-            # 3. Main KV insert (100% of doc tokens, zero-payload gamma scaling on 30 GDN layers) + suffix + MTP decode
+            # 3. Main KV insert (with optional hybrid mapper_tail replay + zero-payload gamma scaling on 30 GDN layers) + MTP decode
             t_m0 = time.monotonic()
             tensors = prepare_insert_tensors(kv_np, idx_np, begin, qsa_layers=self.qsa_layers)
             ident_m = uuid.uuid4().hex
@@ -431,7 +446,7 @@ class PreCogKVRuntime:
             try:
                 (folder / "raw_packed.f16").write_bytes(pack_insert_buffer(tensors, dtype="f16", qsa_layers=self.qsa_layers))
                 ins_spec: dict[str, Any] = dict(
-                    begin=begin, count=cnt, row0=begin, file_rows=cnt, patch="raw",
+                    begin=begin, count=cnt_map, row0=begin, file_rows=cnt, patch="raw",
                     packed_file="raw_packed.f16", packed_dtype="f16",
                 )
                 if self._recurrent_gamma_b64 is not None:
@@ -439,13 +454,16 @@ class PreCogKVRuntime:
                     ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
                 req: dict[str, Any] = dict(
                     id=ident_m, op="generate", prompt=prep["prompt"], patch="none",
-                    tail=min(len(full_toks) - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
+                    tail=min(len(full_toks) - 1, max(32, self.mapper_tail)), replay=1, n_predict=max_tokens, sampling=prep,
                     prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=True,
                     speculative=self.use_speculative, n_ctx=self.n_ctx_pinned,
                     insert=ins_spec,
                 )
                 o = self.ep.swat("main", req)
                 raw = (o.get("content") or "").strip()
+                pc = o.get("prefix_cache") or {}
+                if pc.get("rolling_tokens"):
+                    self._swat_rolling_tokens = int(pc["rolling_tokens"])
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
             s_main = time.monotonic() - t_m0
@@ -456,7 +474,7 @@ class PreCogKVRuntime:
                 calls=calls,
                 content=clean,
                 raw=raw,
-                mapped_tokens=cnt,
+                mapped_tokens=cnt_map,
                 doc_tokens=cnt,
                 seconds_total=time.monotonic() - t0,
                 seconds_dec_8l=s_dec8,
@@ -635,24 +653,32 @@ class PreCogKVRuntime:
             dec_vec, s_dec_vec, ctx_dec = self._decider_h31(messages)
 
         t_p0 = time.monotonic()
-        if is_tool:
-            text_slot = f"<tool_call>\n<function={chosen}>\n"
-            s_ids = self.ep.tokenize("main", text_slot)[:self.k_slots]
-            n_val = len(s_ids)
-            if n_val < self.k_slots:
-                s_ids = s_ids + [198] * (self.k_slots - n_val)
-            s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
-        elif self.no_tool_mode == "nonlexical":
-            n_val = min(4, self.k_slots)
-            s_ids = [198] * self.k_slots
-            s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
+        slot_key = (is_tool, chosen if is_tool else "", self.no_tool_mode)
+        cached_slot = self._slot_tok_cache.get(slot_key)
+        if cached_slot is not None:
+            s_ids, s_valid = cached_slot
         else:
-            text_slot = "ANSWER_DIRECTLY_WITHOUT_TOOLS\n"
-            s_ids = self.ep.tokenize("main", text_slot)[:self.k_slots]
-            n_val = len(s_ids)
-            if n_val < self.k_slots:
-                s_ids = s_ids + [198] * (self.k_slots - n_val)
-            s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
+            if is_tool:
+                text_slot = f"<tool_call>\n<function={chosen}>\n"
+                s_ids = self.ep.tokenize("main", text_slot)[:self.k_slots]
+                n_val = len(s_ids)
+                if n_val < self.k_slots:
+                    s_ids = s_ids + [198] * (self.k_slots - n_val)
+                s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
+            elif self.no_tool_mode == "nonlexical":
+                n_val = min(4, self.k_slots)
+                s_ids = [198] * self.k_slots
+                s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
+            else:
+                text_slot = "ANSWER_DIRECTLY_WITHOUT_TOOLS\n"
+                s_ids = self.ep.tokenize("main", text_slot)[:self.k_slots]
+                n_val = len(s_ids)
+                if n_val < self.k_slots:
+                    s_ids = s_ids + [198] * (self.k_slots - n_val)
+                s_valid = [1.0 if i < n_val else 0.0 for i in range(self.k_slots)]
+            if len(self._slot_tok_cache) > 256:
+                self._slot_tok_cache.clear()
+            self._slot_tok_cache[slot_key] = (s_ids, s_valid)
         s_emb = np.array(self.main_emb[s_ids], dtype=np.float32) * 16.0
         scl = [float(is_tool), conf, margin, 0.0 if is_tool else 0.95]
 
@@ -677,7 +703,11 @@ class PreCogKVRuntime:
         idx12[:, :, 128:] = self.bundle["idx_tail_mean"][:, None, :]
 
         prompt_inj = r_pre + self.placeholder + hdr_str
-        full_ids = self.ep.tokenize("main", prompt_inj)
+        hdr_len = self._hdr_tok_len_cache.get(hdr_str)
+        if hdr_len is None:
+            hdr_len = len(self.ep.tokenize("main", hdr_str))
+            self._hdr_tok_len_cache[hdr_str] = hdr_len
+        full_len = L_pre + self.k_slots + hdr_len
 
         t_m0 = time.monotonic()
         tensors = prepare_insert_tensors(kv24, idx12, L_pre, qsa_layers=self.qsa_layers)
@@ -686,7 +716,7 @@ class PreCogKVRuntime:
             kv_b64 = base64.b64encode(pack_insert_buffer(tensors, dtype="f16", qsa_layers=self.qsa_layers)).decode("ascii")
             req: dict[str, Any] = dict(
                 id=ident, op="generate", prompt=prompt_inj, patch="none",
-                tail=min(len(full_ids) - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
+                tail=min(full_len - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
                 prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=True, n_ctx=self.n_ctx_pinned,
                 speculative=self.use_speculative,
                 insert=dict(
@@ -706,7 +736,7 @@ class PreCogKVRuntime:
                 self._write_insert_files(folder, tensors, include_recurrent=False)
                 req = dict(
                     id=ident, op="generate", prompt=prompt_inj, patch="none",
-                    tail=min(len(full_ids) - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
+                    tail=min(full_len - 1, 32), replay=1, n_predict=max_tokens, sampling=prep,
                     prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=False,
                     insert=dict(begin=L_pre, count=self.k_slots, row0=L_pre, file_rows=self.k_slots, patch="raw"),
                 )
@@ -754,13 +784,44 @@ class PreCogKVRuntime:
         max_tokens: int = 512,
         prefix_at: int = 0,
     ) -> dict[str, Any]:
-        """Full PreCogKV 1.0/v3 turn: Parallel 2-GPU Pipeline OR Decider -> Mapper / Projector / Reasoning-Aware Main."""
-        # Fast 2-GPU Parallel Pipeline for warm multi-turn agent steps:
-        # When len(messages) >= 3 and latest tool output isn't a huge (>=5500 char) fresh Mapper payload,
-        # run Spark Decider (reasoning head, ~0.25s) and M3 Ultra slots[0] prefill IN PARALLEL so
-        # 100% of Spark Decider latency is hidden behind Main's own KV-cache prefill!
-        last_tool_len = len(str(messages[-1].get("content", ""))) if (messages and messages[-1].get("role") == "tool") else 0
-        if len(messages) >= 5 and last_tool_len < 5500:
+        """Full PreCogKV v2/v3 turn: Fast-Path Bypass OR 2-GPU Parallel Pipeline (Turn 1+) OR Mapper / Projector / Reasoning-Aware Main."""
+        last_is_tool = bool(messages) and messages[-1].get("role") == "tool"
+        last_tool_txt = str(messages[-1].get("content", "")) if last_is_tool else ""
+        last_tool_len = len(last_tool_txt)
+
+        # 0. Trivial short non-tool Fast-Path Bypass (v2 & v3):
+        #    Avoid Decider + /swat overhead on tiny direct chats with no tool catalog and no tool output.
+        if not tools and not last_is_tool and self.fast_bypass_chars > 0:
+            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+            if total_chars < self.fast_bypass_chars:
+                out, s_main = self.ep.chat_completions(
+                    messages=messages, tools=None, enable_thinking=True,
+                    reasoning_budget=-1, max_tokens=max_tokens,
+                )
+                u_pt = int((out.get("usage") or {}).get("prompt_tokens") or 0)
+                if u_pt > 0:
+                    self._native_cached_tokens = u_pt
+                msg = out["choices"][0]["message"]
+                return dict(
+                    path="precog_fast_bypass",
+                    calls=msg.get("tool_calls") or [],
+                    content=(msg.get("content") or "").strip(),
+                    reasoning_content=msg.get("reasoning_content") or "",
+                    usage=out.get("usage"),
+                    decider={"tool": "bypass", "confidence": 1.0, "reasoning": "auto", "seconds": 0.0},
+                    seconds_main=s_main,
+                )
+
+        # Fast zero-HTTP structured-document check separating Mapper turns from Parallel-Prefill turns (v2 & v3)
+        is_mapper_candidate = (
+            last_is_tool
+            and last_tool_len >= 600
+            and is_structured_payload(last_tool_txt, max(200, last_tool_len // 3))[0]
+        )
+
+        # A. Warm multi-turn 2-GPU Parallel Pipeline (len >= 5, non-mapper):
+        #    Run lightweight 1-question Spark Decider || Main slots[0] warm_prefill simultaneously!
+        if len(messages) >= 5 and not is_mapper_candidate and last_tool_len < 5500:
             recent_asst_tools = [
                 tuple(tc.get("function", {}).get("name", "") for tc in (m.get("tool_calls") or []))
                 for m in messages[-5:]
@@ -812,34 +873,38 @@ class PreCogKVRuntime:
                 seconds_main=s_warm + s_gen,
             )
 
-        d = self.decide(messages, tools)
+        # B. Turn 1..4 Parallel 2-GPU Prefill Overlap (v2 & v3, non-mapper):
+        #    Overlap full Decider (action + reasoning + H31) with Main's native warm_prefill from Turn 1!
+        s_warm_t1 = 0.0
+        warm_t1_ok = False
+        if self.parallel_turn1 and not is_mapper_candidate:
+            fut_dec = self._par_pool.submit(self.decide, messages, tools)
+            fut_warm = self._par_pool.submit(self.ep.warm_prefill, messages, tools)
+            d = fut_dec.result()
+            try:
+                warm_out, s_warm_t1 = fut_warm.result()
+                w_pt = int((warm_out.get("usage") or {}).get("prompt_tokens") or 0)
+                if w_pt > 0:
+                    self._native_cached_tokens = w_pt
+                warm_t1_ok = True
+            except Exception:
+                warm_t1_ok = False
+        else:
+            d = self.decide(messages, tools)
+
         chosen = d["tool"]
         user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
-        # 1. If latest message is a large structured tool payload -> Structured KV Mapper!
-        #    - PreCogKV v3 (NativeMapperV3): trained on BOTH final answers (JSON/DENSE/LONG14K) AND
-        #      multi-turn tool chains (TOOL=7/7 100%, CHAIN), so it fires on ANY structured tool output
-        #      unless Decider explicitly flags 'high' reasoning.
-        #    - PreCogKV v1/v2: fires when Decider is confident in no_tool without medium/high reasoning.
-        if self.is_v3:
-            can_map = (
-                d["confident"]
-                and (
-                    not self.respect_reasoning
-                    or d["reasoning"] in ("none", "low")
-                    or (d["reasoning"] == "medium" and chosen != "no_tool" and d["confidence"] >= 0.80)
-                )
-                and bool(messages)
-                and messages[-1].get("role") == "tool"
-            )
-        else:
-            can_map = (
-                chosen == "no_tool"
-                and d["confident"]
-                and (not self.respect_reasoning or d["reasoning"] not in ("medium", "high"))
-                and bool(messages)
-                and messages[-1].get("role") == "tool"
-            )
+        # 1. If latest message is a large structured tool payload AND Decider is ready to answer (`chosen == "no_tool"`):
+        #    -> Structured KV Mapper! (When `chosen != "no_tool"`, e.g. multi-city tool chains C08/C11,
+        #       keep the turn on the tool-calling path so the next tool call is never swallowed.)
+        can_map = (
+            chosen == "no_tool"
+            and d["confident"]
+            and (not self.respect_reasoning or d["reasoning"] not in ("medium", "high"))
+            and bool(messages)
+            and messages[-1].get("role") == "tool"
+        )
         if can_map:
             t_txt = str(messages[-1].get("content", ""))
             t_cnt = len(self.ep.tokenize("main", t_txt))
@@ -890,14 +955,18 @@ class PreCogKVRuntime:
             if u_pt > 0:
                 self._native_cached_tokens = u_pt
             msg = out["choices"][0]["message"]
+            d_clean = {k: v for k, v in d.items() if k != "h31"}
+            if warm_t1_ok:
+                d_clean["parallel_warm_s"] = round(s_warm_t1, 3)
+                d_clean["parallel_saved_s"] = round(min(d["seconds"], s_warm_t1), 3)
             return dict(
                 path="precog_decider_fast",
                 calls=msg.get("tool_calls") or [],
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
-                decider={k: v for k, v in d.items() if k != "h31"},
-                seconds_main=s_main,
+                decider=d_clean,
+                seconds_main=s_warm_t1 + s_main,
             )
 
         need_think = (
@@ -918,6 +987,9 @@ class PreCogKVRuntime:
                 self._native_cached_tokens = u_pt
             msg = out["choices"][0]["message"]
             d_clean = {k: v for k, v in d.items() if k != "h31"}
+            if warm_t1_ok:
+                d_clean["parallel_warm_s"] = round(s_warm_t1, 3)
+                d_clean["parallel_saved_s"] = round(min(d["seconds"], s_warm_t1), 3)
             return dict(
                 path="reasoning_aware_main",
                 url_guard_triggered=url_guarded,
@@ -926,13 +998,18 @@ class PreCogKVRuntime:
                 reasoning_content=msg.get("reasoning_content") or "",
                 usage=out.get("usage"),
                 decider=d_clean,
-                seconds_main=s_main,
+                seconds_main=s_warm_t1 + s_main,
             )
 
-        # 3. Confident fast path:
-        #    If recent turns warmed Main's native KV slot ahead of /swat's rolling cache (>1024 tokens ahead),
-        #    reuse Main's warm native KV cache at reasoning_budget_tokens=0 (same prompt prefix = 98% KV hit, 0-think)!
-        if self._native_cached_tokens > self._swat_rolling_tokens + 1024 and len(messages) >= 4:
+        # 3. Confident fast path (v2 & v3):
+        #    When Turn-1+ parallel warm_prefill already warmed Main's native KV slot (with 0-think confidence
+        #    and /swat is not warmer than native slots[0]), decode directly at reasoning_budget_tokens=0
+        #    (98-100% KV-cache hit, 0 thinking tokens, zero /internal/swat re-prefill or base64 transfer!).
+        native_already_warm = (
+            (warm_t1_ok and self._native_cached_tokens >= self._swat_rolling_tokens)
+            or (self._native_cached_tokens > self._swat_rolling_tokens + 1024 and len(messages) >= 3)
+        )
+        if native_already_warm:
             out, s_main = self.ep.chat_completions(
                 messages=messages, tools=tools, enable_thinking=False,
                 reasoning_budget=0, max_tokens=max_tokens,
@@ -941,14 +1018,18 @@ class PreCogKVRuntime:
             if u_pt > 0:
                 self._native_cached_tokens = u_pt
             msg = out["choices"][0]["message"]
+            d_clean = {k: v for k, v in d.items() if k != "h31"}
+            if warm_t1_ok:
+                d_clean["parallel_warm_s"] = round(s_warm_t1, 3)
+                d_clean["parallel_saved_s"] = round(min(d["seconds"], s_warm_t1), 3)
             return dict(
                 path="precog_decider_fast",
                 calls=msg.get("tool_calls") or [],
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
-                decider={k: v for k, v in d.items() if k != "h31"},
-                seconds_main=s_main,
+                decider=d_clean,
+                seconds_main=s_warm_t1 + s_main,
             )
 
         #    Otherwise -> Steering Projector (16 virtual QSA KV slots, zero text, zero disk I/O, think=0!)

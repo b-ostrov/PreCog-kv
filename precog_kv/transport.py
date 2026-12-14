@@ -1,11 +1,14 @@
 """Unified llama.cpp transport client for BOTH single-node (2 local llama-servers) and multi-node cluster (:8090 RDMA)."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import subprocess
+import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -28,9 +31,68 @@ class LlamaEndpoint:
         self.main_model = main_model
         self.timeout = timeout
         self._cluster_cfg: tuple[str, str, str] | None = None
+        self._tls = threading.local()
         self.swat_dir = Path(swat_dir) if swat_dir else Path(os.environ.get("LLAMA_SWAT_DIR", "/tmp/precog_kv_ipc"))
         self.swat_dir.mkdir(parents=True, exist_ok=True)
         self.swat_token = swat_token or self._load_or_create_token()
+
+    def _get_conn(self, host: str, port: int, scheme: str) -> http.client.HTTPConnection:
+        conns: dict[tuple[str, int, str], http.client.HTTPConnection] = getattr(self._tls, "conns", None)
+        if conns is None:
+            conns = {}
+            self._tls.conns = conns
+        key = (host, port, scheme)
+        conn = conns.get(key)
+        if conn is None:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=self.timeout)
+            conns[key] = conn
+        return conn
+
+    def _drop_conn(self, host: str, port: int, scheme: str) -> None:
+        conns = getattr(self._tls, "conns", None)
+        if not conns:
+            return
+        conn = conns.pop((host, port, scheme), None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _http_post_raw(self, url: str, data: bytes, headers: dict[str, str]) -> tuple[int, str, bytes]:
+        """Fast thread-local HTTP/1.1 keep-alive POST with automatic stale-socket reconnect."""
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme or "http"
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        req_headers = {"Connection": "keep-alive"}
+        req_headers.update(headers)
+        for attempt in range(2):
+            conn = self._get_conn(host, port, scheme)
+            try:
+                conn.request("POST", path, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                status = resp.status
+                ctype = resp.getheader("Content-Type", "application/json")
+                if resp.getheader("Connection", "").lower() == "close":
+                    self._drop_conn(host, port, scheme)
+                if status >= 400:
+                    raise urllib.error.HTTPError(url, status, resp.reason, resp.headers, None)
+                return status, ctype, body
+            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, http.client.ResponseNotReady,
+                    http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                self._drop_conn(host, port, scheme)
+                if attempt == 1:
+                    raise
+            except Exception:
+                self._drop_conn(host, port, scheme)
+                raise
+        raise RuntimeError(f"POST failed for {url}")
 
     def _load_or_create_token(self) -> str:
         auth_file = self.swat_dir / ".authorization.json"
@@ -65,15 +127,42 @@ class LlamaEndpoint:
         swat_dir: str | Path | None = None,
     ) -> "LlamaEndpoint":
         """Auto-discover Main and Decider child ports from a llama-cluster router (:8090)."""
-        with urllib.request.urlopen(f"{cluster_url.rstrip('/')}/models", timeout=10) as r:
-            data = json.loads(r.read().decode()).get("data", [])
-        loaded = {m["id"]: m.get("status", {}).get("value") for m in data}
-        if loaded.get(main_model_id) != "loaded" or loaded.get(decider_model_id) != "loaded":
-            raise RuntimeError(f"Cluster models not loaded: {loaded}")
+        base = cluster_url.rstrip("/")
+        candidates = [m.strip() for m in main_model_id.split(",") if m.strip()]
 
-        # Discover local listening ports of llama-server child processes
+        def _fetch_loaded() -> dict[str, str]:
+            with urllib.request.urlopen(f"{base}/models", timeout=10) as r:
+                data = json.loads(r.read().decode()).get("data", [])
+            return {m["id"]: m.get("status", {}).get("value") for m in data}
+
+        loaded = _fetch_loaded()
+        active_main = next((c for c in candidates if loaded.get(c) == "loaded"), None)
+        if active_main and loaded.get(decider_model_id) != "loaded":
+            try:
+                req = urllib.request.Request(
+                    f"{base}/models/load",
+                    data=json.dumps({"model": decider_model_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as _:
+                    pass
+            except Exception:
+                pass
+            deadline = time.monotonic() + 25.0
+            while time.monotonic() < deadline:
+                loaded = _fetch_loaded()
+                if loaded.get(decider_model_id) == "loaded":
+                    break
+                time.sleep(0.5)
+
+        if not active_main or loaded.get(decider_model_id) != "loaded":
+            raise RuntimeError(f"Cluster models not loaded (need {candidates} + {decider_model_id}): {loaded}")
+
+        # Discover local listening ports of llama-server child processes by exact --alias match
         ps_out = subprocess.check_output(["ps", "-eo", "pid,command"]).decode(errors="ignore")
         main_port = dec_port = None
+        dec_pat = re.compile(rf"--alias\s+{re.escape(decider_model_id)}(?:\s|$)")
+        main_pat = re.compile(rf"--alias\s+{re.escape(active_main)}(?:\s|$)")
         for line in ps_out.splitlines():
             if "llama-server" not in line or "--port" not in line:
                 continue
@@ -81,17 +170,19 @@ class LlamaEndpoint:
             if not pm:
                 continue
             port = int(pm.group(1))
-            if decider_model_id in line or (dec_port is None and "decider-flash" in line):
+            if dec_pat.search(line):
                 dec_port = port
-            elif main_model_id in line or (main_port is None and ("qwen3.8" in line.lower() or "qwen38" in line.lower() or "qwen4" in line.lower())):
+            elif main_pat.search(line):
                 main_port = port
         if not main_port or not dec_port:
-            raise RuntimeError(f"Could not auto-discover child ports (main={main_port}, dec={dec_port})")
+            raise RuntimeError(
+                f"Could not auto-discover child ports for {active_main}/{decider_model_id} (main={main_port}, dec={dec_port})"
+            )
         ep = cls(
             main_url=f"http://127.0.0.1:{main_port}",
             decider_url=f"http://127.0.0.1:{dec_port}",
             swat_dir=swat_dir,
-            main_model=main_model_id,
+            main_model=active_main,
         )
         ep._cluster_cfg = (cluster_url, main_model_id, decider_model_id)
         return ep
@@ -113,19 +204,17 @@ class LlamaEndpoint:
         h = {"Content-Type": "application/json"}
         if headers:
             h.update(headers)
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         try:
-            req = urllib.request.Request(url, data=data, headers=h)
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return json.loads(r.read().decode("utf-8"))
+            _, _, body = self._http_post_raw(url, data, h)
+            return json.loads(body.decode("utf-8"))
         except Exception:
             if self._cluster_cfg:
                 old_main, old_dec = self.main_url, self.decider_url
                 if self.refresh_cluster_ports():
                     new_url = url.replace(old_main, self.main_url).replace(old_dec, self.decider_url)
-                    req = urllib.request.Request(new_url, data=data, headers=h)
-                    with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                        return json.loads(r.read().decode("utf-8"))
+                    _, _, body = self._http_post_raw(new_url, data, h)
+                    return json.loads(body.decode("utf-8"))
             raise
 
     def swat(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -209,14 +298,10 @@ class LlamaEndpoint:
         headers = {"Content-Type": "application/json", "X-SWAT-Bypass": "1"}
         url = f"{self.main_url}/v1/chat/completions"
         try:
-            req = urllib.request.Request(url, data=raw_body, headers=headers)
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.status, r.headers.get("Content-Type", "application/json"), r.read()
+            return self._http_post_raw(url, raw_body, headers)
         except Exception:
             if self._cluster_cfg and self.refresh_cluster_ports():
-                req = urllib.request.Request(f"{self.main_url}/v1/chat/completions", data=raw_body, headers=headers)
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return r.status, r.headers.get("Content-Type", "application/json"), r.read()
+                return self._http_post_raw(f"{self.main_url}/v1/chat/completions", raw_body, headers)
             raise
 
     def health(self) -> dict[str, Any]:
