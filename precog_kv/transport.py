@@ -28,6 +28,7 @@ class LlamaEndpoint:
     ):
         self.main_url = main_url.rstrip("/")
         self.decider_url = decider_url.rstrip("/")
+        self.spark_decider_url = (os.environ.get("PRECOG_SPARK_DECIDER_URL") or "").strip().rstrip("/")
         self.main_model = main_model
         self.timeout = timeout
         self._cluster_cfg: tuple[str, str, str] | None = None
@@ -237,7 +238,13 @@ class LlamaEndpoint:
         if return_h31:
             payload["return_h31"] = True
             payload["h31_mode"] = h31_mode
-        out = self._post(f"{self.decider_url}/v1/decisions", payload)
+        if self.spark_decider_url:
+            try:
+                out = self._post(f"{self.spark_decider_url}/v1/decisions", payload)
+            except Exception:
+                out = self._post(f"{self.decider_url}/v1/decisions", payload)
+        else:
+            out = self._post(f"{self.decider_url}/v1/decisions", payload)
         dt = time.monotonic() - t0
         if return_h31:
             return out["answers"], dt, out.get("h31_b64")
@@ -251,6 +258,7 @@ class LlamaEndpoint:
         reasoning_budget: int = -1,
         max_tokens: int = 1024,
         temperature: float = 0.0,
+        preserve_thinking: bool | None = None,
     ) -> tuple[dict[str, Any], float]:
         t0 = time.monotonic()
         # CRITICAL (llama.cpp server-decider-tools.h:359-366):
@@ -258,12 +266,15 @@ class LlamaEndpoint:
         # invalidates 100% of slots[0]'s prefix KV cache! Always keep `enable_thinking: True` and control
         # thinking length via `reasoning_budget_tokens` (0 = zero thinking with 100% identical prompt prefix!).
         eff_budget = 0 if not enable_thinking else reasoning_budget
+        ct_kwargs: dict[str, Any] = {"enable_thinking": True}
+        if preserve_thinking is not None:
+            ct_kwargs["preserve_thinking"] = preserve_thinking
         body: dict[str, Any] = {
             "model": self.main_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": True},
+            "chat_template_kwargs": ct_kwargs,
         }
         if tools:
             body["tools"] = tools
@@ -271,6 +282,118 @@ class LlamaEndpoint:
             body["reasoning_budget_tokens"] = eff_budget
         out = self._post(f"{self.main_url}/v1/chat/completions", body, headers={"X-SWAT-Bypass": "1"})
         return out, time.monotonic() - t0
+
+    def chat_completions_speculative(
+        self,
+        messages: list[dict[str, Any]],
+        cancel_event: threading.Event,
+        tools: list[dict[str, Any]] | None = None,
+        reasoning_budget: int = 0,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+    ) -> tuple[dict[str, Any] | None, float, bool]:
+        """Speculatively run Main (streaming) in parallel with Spark Decider.
+        Always lets Main finish prompt prefill into slots[0]; if `cancel_event` is set by the time
+        token 1 arrives, aborts immediately (1 token cost, 100% KV cache preserved in slots[0]!)
+        and returns (None, elapsed_s, True). Otherwise completes the stream in 1 single round-trip!"""
+        t0 = time.monotonic()
+        body: dict[str, Any] = {
+            "model": self.main_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": True},
+            "reasoning_budget_tokens": max(0, reasoning_budget),
+        }
+        if tools:
+            body["tools"] = tools
+        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        parsed = urllib.parse.urlsplit(f"{self.main_url}/v1/chat/completions")
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=self.timeout)
+        try:
+            conn.request("POST", path, body=data, headers={
+                "Content-Type": "application/json",
+                "X-SWAT-Bypass": "1",
+            })
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                raw_err = resp.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Speculative chat HTTP {resp.status}: {raw_err[:200]}")
+
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            tc_by_idx: dict[int, dict[str, Any]] = {}
+            usage: dict[str, Any] | None = None
+            finish_reason = "stop"
+            seen_first_chunk = False
+
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                payload_s = line[5:].strip()
+                if payload_s == "[DONE]":
+                    break
+                if cancel_event.is_set():
+                    conn.close()
+                    return None, time.monotonic() - t0, True
+                try:
+                    ev = json.loads(payload_s)
+                except Exception:
+                    continue
+                seen_first_chunk = True
+                if ev.get("usage"):
+                    usage = ev["usage"]
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                ch0 = choices[0]
+                if ch0.get("finish_reason"):
+                    finish_reason = ch0["finish_reason"]
+                delta = ch0.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(delta["reasoning_content"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    cur = tc_by_idx.setdefault(idx, {
+                        "id": tc.get("id") or f"call_{idx}",
+                        "type": tc.get("type") or "function",
+                        "function": {"name": "", "arguments": ""},
+                    })
+                    if tc.get("id"):
+                        cur["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        cur["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        cur["function"]["arguments"] += fn["arguments"]
+                if cancel_event.is_set() and seen_first_chunk:
+                    conn.close()
+                    return None, time.monotonic() - t0, True
+
+            msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+            if reasoning_parts:
+                msg["reasoning_content"] = "".join(reasoning_parts)
+            if tc_by_idx:
+                msg["tool_calls"] = [tc_by_idx[k] for k in sorted(tc_by_idx)]
+            out = {
+                "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                "usage": usage,
+            }
+            return out, time.monotonic() - t0, False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def warm_prefill(
         self,

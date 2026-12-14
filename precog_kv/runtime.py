@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -41,12 +45,12 @@ ACTION_INSTR = (
 )
 REASONING_INSTR = "How much step-by-step reasoning does the assistant need before responding?"
 REASONING_CRITERIA = {
-    "none": "No reasoning needed: simple lookup, direct factual extraction, or straightforward tool call.",
-    "low": "Brief check: minor arithmetic, string operation, or parameter selection.",
-    "medium": "Moderate reasoning: multi-step tool chaining, disambiguation, or multi-city comparison.",
-    "high": "Deep reasoning: math word problem, combinatorics, complex logic, or coding analysis.",
+    "none": "Direct execution: clear next tool call, filling known parameters, opening an obvious link/file/URL, reading/listing output, or extracting a visible fact.",
+    "low": "Brief check: choosing among several similar options, filtering results, light arithmetic, or verifying a detail.",
+    "medium": "Moderate planning: multi-constraint comparison, recovering from an unexpected output, or ambiguous multi-step synthesis.",
+    "high": "Deep reasoning: hard math/logic puzzle, complex code debugging, or multi-document synthesis.",
 }
-REASONING_BUDGETS = {"none": 0, "low": 192, "medium": 384, "high": 768}
+REASONING_BUDGETS = {"none": 0, "low": 80, "medium": 192, "high": 384}
 
 
 def _tool_summary(t: dict[str, Any]) -> str:
@@ -220,7 +224,20 @@ class PreCogKVRuntime:
         self._swat_rolling_tokens: int = 0
         self._slot_tok_cache: dict[tuple[int, str, str], tuple[list[int], list[float]]] = {}
         self._hdr_tok_len_cache: dict[str, int] = {}
+        self._obs_prune_cache: dict[str, str] = {}
+        env_prune = os.environ.get("PRECOG_DOM_PRUNER")
+        # Data-driven WebVoyager A/B:
+        # - On 122B (v2), Spark v1.2 DOM pruning (~0.45s) beats 122B prefill (~3-7s) -> 1.78x Apple, 2.04x Amazon!
+        # - On 3B-active MoE (v3), M3 Metal prefill is faster than serial v1.3 chunk scoring -> keep 2-GPU parallel!
+        self.enable_dom_pruner = (
+            (env_prune.strip().lower() not in ("0", "false", "no", "off"))
+            if env_prune is not None
+            else (not self.is_v3)
+        )
         self._par_pool = ThreadPoolExecutor(max_workers=2)
+        self.spark_mapper_url = (os.environ.get("PRECOG_SPARK_MAPPER_URL") or "").strip().rstrip("/")
+        self._spark_lock = threading.Lock()
+        self._spark_conn: http.client.HTTPConnection | None = None
         # Pre-pack recurrent constants once in RAM for zero-overhead Mapper Transport v2 (v1/v2 only; v3 uses gamma_only)
         self._packed_recr_f16: bytes | None = (
             None if self.is_v3 else pack_recurrent_buffer(
@@ -362,6 +379,54 @@ class PreCogKVRuntime:
             for L, arr_s in zip(self.bundle["rs_layers"], self.bundle["s_mean"]):
                 np.ascontiguousarray(arr_s, dtype=np.float32).tofile(folder / f"raw_RS_S-{L}.f32")
 
+    def _spark_teleport_kv(
+        self,
+        doc_text: str,
+        user_goal: str,
+        full_doc_tokens: list[int],
+        begin: int,
+    ) -> tuple[bytes, dict[str, Any]] | None:
+        """Call On-Spark CUDA KV Teleportation Daemon (0 RPC, 0 SSD, raw binary over 10G/40G link)."""
+        if not self.spark_mapper_url:
+            return None
+        parsed = urllib.parse.urlsplit(self.spark_mapper_url)
+        host = parsed.hostname or "192.168.100.2"
+        port = parsed.port or 18098
+        payload = json.dumps({
+            "version": "v3" if self.is_v3 else "v2",
+            "doc_text": doc_text,
+            "user_goal": user_goal,
+            "full_doc_tokens": full_doc_tokens,
+            "begin": begin,
+        }, separators=(",", ":")).encode("utf-8")
+        with self._spark_lock:
+            for attempt in range(2):
+                try:
+                    if self._spark_conn is None:
+                        self._spark_conn = http.client.HTTPConnection(host, port, timeout=60)
+                    self._spark_conn.request("POST", "/v1/teleport_kv", body=payload, headers={
+                        "Content-Type": "application/json",
+                        "Connection": "keep-alive",
+                    })
+                    resp = self._spark_conn.getresponse()
+                    raw = resp.read()
+                    if resp.status != 200:
+                        return None
+                    meta_len = int.from_bytes(raw[:4], "little")
+                    meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
+                    packed = raw[4 + meta_len:]
+                    return packed, meta
+                except Exception:
+                    if self._spark_conn is not None:
+                        try:
+                            self._spark_conn.close()
+                        except Exception:
+                            pass
+                        self._spark_conn = None
+                    if attempt == 1:
+                        return None
+        return None
+
     def run_mapper(
         self,
         messages: list[dict[str, Any]],
@@ -370,26 +435,106 @@ class PreCogKVRuntime:
         user_goal: str,
         max_tokens: int = 512,
         prefix_at: int = 0,
+        append_question: bool = True,
+        prefill_only_insert: bool = False,
     ) -> dict[str, Any] | None:
-        """Teleport a large structured tool payload directly into Main's KV cache (0 GB kNN)."""
+        """Teleport a large tool payload directly into Main's Unified slots[0] KV cache (On-Spark CUDA or local MPS)."""
         t0 = time.monotonic()
-        if self.is_v3:
-            # PreCogKV v3 (Qwen4-35B): exact parity with Stage 2/3 training — append the concise question
-            # suffix AFTER the injected tool output so QSA + Lightning Indexer queries carry the lookup key!
+        if append_question:
             msgs_m = list(messages) + [
                 dict(role="user", content=f"Using only the tool output above, answer concisely: {user_goal}")
             ]
-            chat: dict[str, Any] = dict(messages=msgs_m, temperature=0, chat_template_kwargs=dict(enable_thinking=False))
-            if tools:
-                chat["tools"] = tools
-            prep = self.ep.swat("main", dict(op="prepare_chat", chat=chat))
-            full_toks = self.ep.tokenize("main", prep["prompt"])
-            doc_toks = self.ep.tokenize("main", tool_text)
-            begin, _, cnt = align_subsequence(full_toks, doc_toks)
-            cnt_map = cnt - self.mapper_tail
-            if begin < 0 or cnt_map < 32 or cnt > 4096:
-                return None
+        else:
+            msgs_m = list(messages)
+        chat: dict[str, Any] = dict(messages=msgs_m, temperature=0, chat_template_kwargs=dict(enable_thinking=True))
+        if tools:
+            chat["tools"] = tools
+        prep = self.ep.swat("main", dict(op="prepare_chat", chat=chat))
+        prompt_m = prep["prompt"]
+        if prompt_m.endswith("<think>"):
+            prompt_m += "</think>"
+        elif prompt_m.endswith("<think>\n"):
+            prompt_m += "\n</think>\n\n"
+        full_toks = self.ep.tokenize("main", prompt_m)
+        doc_toks = self.ep.tokenize("main", tool_text)
+        begin, _, cnt = align_subsequence(full_toks, doc_toks)
+        cnt_map = cnt - self.mapper_tail
+        if begin < 0 or cnt_map < 32 or (self.is_v3 and cnt > 8192):
+            return None
 
+        # Fast-Path: On-Spark CUDA KV Teleportation Daemon (eliminates 159 MB RPC + 8 disk files!)
+        if self.spark_mapper_url:
+            t_sp0 = time.monotonic()
+            sp_res = self._spark_teleport_kv(tool_text, user_goal, full_toks[begin:begin + cnt], begin)
+            if sp_res is not None:
+                packed_bytes, smeta = sp_res
+                s_spark_wire = time.monotonic() - t_sp0
+                s_begin = int(smeta["begin"])
+                s_cnt = int(smeta["cnt"])
+                s_cnt_map = int(smeta["cnt_map"])
+                t_m0 = time.monotonic()
+                ident_m = uuid.uuid4().hex
+                folder = self.ep.swat_dir / ident_m
+                folder.mkdir(parents=True, exist_ok=True)
+                try:
+                    (folder / "raw_packed.f16").write_bytes(packed_bytes)
+                    ins_spec: dict[str, Any] = dict(
+                        begin=s_begin, count=s_cnt_map, row0=s_begin, file_rows=s_cnt, patch="raw",
+                        packed_file="raw_packed.f16", packed_dtype="f16", keep_in_slot=True,
+                    )
+                    if self.is_v3:
+                        if self._recurrent_gamma_b64 is not None:
+                            ins_spec["recurrent"] = "gamma"
+                            ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
+                    else:
+                        if self._packed_recr_f16 is not None:
+                            (folder / "raw_recr.f16").write_bytes(self._packed_recr_f16)
+                            ins_spec["recurrent"] = True
+                            ins_spec["recurrent_packed_file"] = "raw_recr.f16"
+                            ins_spec["recurrent_dtype"] = "f16"
+                            ins_spec["verify_recurrent"] = False
+                        if self._recurrent_gamma_b64 is not None:
+                            ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
+                    req: dict[str, Any] = dict(
+                        id=ident_m, op="generate", prompt=prompt_m, patch="none",
+                        tail=min(len(full_toks) - 1, max(32, self.mapper_tail)), replay=1,
+                        n_predict=1 if prefill_only_insert else max_tokens, sampling=prep,
+                        prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=True,
+                        speculative=(not prefill_only_insert) and self.use_speculative, n_ctx=self.n_ctx_pinned,
+                        insert=ins_spec,
+                    )
+                    o = self.ep.swat("main", req)
+                    raw = (o.get("content") or "").strip()
+                    pc = o.get("prefix_cache") or {}
+                    if pc.get("rolling_tokens"):
+                        self._swat_rolling_tokens = int(pc["rolling_tokens"])
+                        self._native_cached_tokens = max(self._native_cached_tokens, int(pc["rolling_tokens"]))
+                finally:
+                    shutil.rmtree(folder, ignore_errors=True)
+                s_main = time.monotonic() - t_m0
+                calls, clean = parse_qwen_tool_calls(raw)
+                return dict(
+                    path="precog_mapper_spark",
+                    calls=calls,
+                    content=clean,
+                    raw=raw,
+                    mapped_tokens=s_cnt_map,
+                    doc_tokens=s_cnt,
+                    seconds_total=time.monotonic() - t0,
+                    seconds_dec_8l=float(smeta.get("s_dec8", 0.0)),
+                    seconds_map=float(smeta.get("s_map", 0.0)),
+                    seconds_pack=float(smeta.get("s_pack", 0.0)),
+                    seconds_spark_wire=round(s_spark_wire, 4),
+                    seconds_main=s_main,
+                    insert_timing=o.get("insert_timing"),
+                    prefix_cache=o.get("prefix_cache"),
+                    ctx_cache_main=o.get("ctx_cache"),
+                    ctx_cache_dec=smeta.get("ctx_cache_dec"),
+                    speculative=o.get("speculative"),
+                )
+
+        if self.is_v3:
+            # Local fallback path (if Spark Mapper daemon is not configured/reachable)
             # 1. Decider v1.3 8-layer extraction on raw doc_text (+ optional Question suffix)
             t_d0 = time.monotonic()
             dec_prompt = (
@@ -447,13 +592,13 @@ class PreCogKVRuntime:
                 (folder / "raw_packed.f16").write_bytes(pack_insert_buffer(tensors, dtype="f16", qsa_layers=self.qsa_layers))
                 ins_spec: dict[str, Any] = dict(
                     begin=begin, count=cnt_map, row0=begin, file_rows=cnt, patch="raw",
-                    packed_file="raw_packed.f16", packed_dtype="f16",
+                    packed_file="raw_packed.f16", packed_dtype="f16", keep_in_slot=True,
                 )
                 if self._recurrent_gamma_b64 is not None:
                     ins_spec["recurrent"] = "gamma"
                     ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
                 req: dict[str, Any] = dict(
-                    id=ident_m, op="generate", prompt=prep["prompt"], patch="none",
+                    id=ident_m, op="generate", prompt=prompt_m, patch="none",
                     tail=min(len(full_toks) - 1, max(32, self.mapper_tail)), replay=1, n_predict=max_tokens, sampling=prep,
                     prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=True,
                     speculative=self.use_speculative, n_ctx=self.n_ctx_pinned,
@@ -464,6 +609,7 @@ class PreCogKVRuntime:
                 pc = o.get("prefix_cache") or {}
                 if pc.get("rolling_tokens"):
                     self._swat_rolling_tokens = int(pc["rolling_tokens"])
+                    self._native_cached_tokens = max(self._native_cached_tokens, int(pc["rolling_tokens"]))
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
             s_main = time.monotonic() - t_m0
@@ -488,11 +634,16 @@ class PreCogKVRuntime:
             )
 
         msgs_m = list(messages) + [dict(role="user", content=f"Using only the tool output above, answer concisely: {user_goal}")]
-        chat: dict[str, Any] = dict(messages=msgs_m, temperature=0, chat_template_kwargs=dict(enable_thinking=False))
+        chat: dict[str, Any] = dict(messages=msgs_m, temperature=0, chat_template_kwargs=dict(enable_thinking=True))
         if tools:
             chat["tools"] = tools
         prep = self.ep.swat("main", dict(op="prepare_chat", chat=chat))
-        full_toks = self.ep.tokenize("main", prep["prompt"])
+        prompt_m = prep["prompt"]
+        if prompt_m.endswith("<think>"):
+            prompt_m += "</think>"
+        elif prompt_m.endswith("<think>\n"):
+            prompt_m += "\n</think>\n\n"
+        full_toks = self.ep.tokenize("main", prompt_m)
         doc_toks = self.ep.tokenize("main", tool_text)
         begin, _, cnt = align_subsequence(full_toks, doc_toks)
         if begin < 0 or cnt - self.mapper_tail < 32:
@@ -514,7 +665,15 @@ class PreCogKVRuntime:
             return None
         db, _, dc = align_subsequence(dec_ptoks, full_toks[begin:begin + cnt])
         if db < 0 or dc != cnt:
-            return None
+            # Handle 1-2 boundary token merges (e.g. leading/trailing newline) cleanly
+            if cnt > 64:
+                db2, _, dc2 = align_subsequence(dec_ptoks, full_toks[begin + 2:begin + cnt - 2])
+                if db2 >= 0 and dc2 == cnt - 4:
+                    begin += 2
+                    cnt -= 4
+                    db, dc = db2, dc2
+            if db < 0 or dc != cnt:
+                return None
 
         ident_d = uuid.uuid4().hex
         fdec = self.ep.swat_dir / ident_d
@@ -574,18 +733,18 @@ class PreCogKVRuntime:
                 (folder / "raw_recr.f16").write_bytes(self._packed_recr_f16)
                 ins_spec: dict[str, Any] = dict(
                     begin=begin, count=cnt - self.mapper_tail, row0=begin, file_rows=cnt, patch="raw",
-                    packed_file="raw_packed.f16", packed_dtype="f16",
+                    packed_file="raw_packed.f16", packed_dtype="f16", keep_in_slot=True,
                     recurrent=True, recurrent_packed_file="raw_recr.f16", recurrent_dtype="f16", verify_recurrent=False,
                 )
                 if self._recurrent_gamma_b64 is not None:
                     ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
             else:
                 self._write_insert_files(folder, tensors, include_recurrent=True)
-                ins_spec = dict(begin=begin, count=cnt - self.mapper_tail, row0=begin, file_rows=cnt, patch="raw", recurrent=True)
+                ins_spec = dict(begin=begin, count=cnt - self.mapper_tail, row0=begin, file_rows=cnt, patch="raw", recurrent=True, keep_in_slot=True)
                 if self._recurrent_gamma_b64 is not None:
                     ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
             req: dict[str, Any] = dict(
-                id=ident_m, op="generate", prompt=prep["prompt"], patch="none",
+                id=ident_m, op="generate", prompt=prompt_m, patch="none",
                 tail=min(len(full_toks) - 1, self.mapper_tail), replay=1, n_predict=max_tokens, sampling=prep,
                 prefix_cache=(prefix_at > 0), prefix_at=prefix_at, reuse_ctx=self.use_transport_v2,
                 speculative=self.use_speculative,
@@ -635,7 +794,7 @@ class PreCogKVRuntime:
         """Inject 16 token-aligned QSA KV+Indexer virtual slots (zero text directive, zero GDN touch, zero disk I/O in v2)."""
         t0 = time.monotonic()
         is_tool = 0 if chosen == "no_tool" else 1
-        chat: dict[str, Any] = dict(messages=messages, temperature=0, chat_template_kwargs=dict(enable_thinking=False))
+        chat: dict[str, Any] = dict(messages=messages, temperature=0, chat_template_kwargs=dict(enable_thinking=True))
         if tools:
             chat["tools"] = tools
         prep = self.ep.swat("main", dict(op="prepare_chat", chat=chat))
@@ -643,6 +802,10 @@ class PreCogKVRuntime:
         marker = "<|im_start|>assistant\n"
         pos_m = prompt_orig.rfind(marker)
         r_pre, hdr_str = prompt_orig[:pos_m], prompt_orig[pos_m:]
+        if hdr_str.endswith("<think>"):
+            hdr_str += "</think>"
+        elif hdr_str.endswith("<think>\n"):
+            hdr_str += "\n</think>\n\n"
         pre_ids = self.ep.tokenize("main", r_pre)
         L_pre = len(pre_ids)
 
@@ -766,16 +929,159 @@ class PreCogKVRuntime:
         )
 
     def decide_reasoning_only(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Fast 1-question Spark Decider call (no tool schemas) for warm multi-turn parallel overlap."""
-        state = _decider_context(messages)
-        ans, s_dec = self.ep.decide(
-            state,
-            {"reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA)},
+        """Fast Spark Decider call (no tool schemas, tight 1.2K-char state -> ~0.12s) for speculative parallel overlap."""
+        state = _decider_context(
+            messages,
+            max_tool_chars=500,
+            max_system_chars=200,
+            max_user_chars=500,
+            max_recent_messages=3,
+            max_total_chars=1200,
         )
+        q_map: dict[str, dict[str, Any]] = {
+            "reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA),
+        }
+        ans, s_dec = self.ep.decide(state, q_map)
+        r_ans = ans["reasoning"]
+        r_probs = r_ans.get("probabilities") or {}
         return dict(
             tool="auto", confidence=1.0, margin=1.0, confident=True,
-            reasoning=ans["reasoning"]["choice"], seconds=s_dec, h31=None,
+            reasoning=r_ans["choice"],
+            none_prob=float(r_probs.get("none", 1.0 if r_ans["choice"] == "none" else 0.0)),
+            sufficient_ready_prob=0.0,
+            seconds=s_dec, h31=None,
         )
+
+    @staticmethod
+    def _stall_level(messages: list[dict[str, Any]]) -> int:
+        """Domain-agnostic loop detector: identical consecutive tool calls, 2-cycles, or repeated stalls (0..3)."""
+        recent = [
+            tuple(tc.get("function", {}).get("name", "") for tc in (m.get("tool_calls") or []))
+            for m in messages[-12:]
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        ][-5:]
+        if len(recent) < 2:
+            return 0
+        stall = 0
+        if recent[-1] == recent[-2]:
+            stall += 1
+        if len(recent) >= 3 and recent[-1] == recent[-3]:
+            stall += 1
+        if len(recent) >= 4 and len(set(recent[-4:])) <= 2 and recent[-1] == recent[-2]:
+            stall += 1
+        return min(3, stall)
+
+    def _prune_large_observations(
+        self,
+        messages: list[dict[str, Any]],
+        user_goal: str,
+        skip_last: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int]:
+        """Deterministic Spark 4B Bidirectional DOM/Observation Pruner (KV-cache prefix safe across turns!)."""
+        if not self.enable_dom_pruner or not user_goal:
+            return messages, None, 0
+
+        out_msgs = list(messages)
+        fresh_dec: dict[str, Any] | None = None
+        chars_saved = 0
+        last_idx = len(out_msgs) - 1
+
+        for idx, m in enumerate(out_msgs):
+            role = m.get("role")
+            if role not in ("tool", "user"):
+                continue
+            if skip_last and idx == last_idx:
+                continue
+            txt = str(m.get("content", ""))
+            # Only prune genuinely bloated observations (>= 12,000 chars) so normal tool outputs keep 100% of refs/IDs!
+            if role == "user" and len(txt) < 12000:
+                continue
+            if role == "tool" and len(txt) < 12000:
+                continue
+
+            key = hashlib.sha256(f"{user_goal[:240]}\n{txt}".encode("utf-8")).hexdigest()[:20]
+            cached = self._obs_prune_cache.get(key)
+            if cached is not None:
+                chars_saved += max(0, len(txt) - len(cached))
+                out_msgs[idx] = dict(m, content=cached)
+                continue
+
+            # Only invoke Spark Decider on the NEWEST uncached observation (never re-score old history)
+            if idx != last_idx:
+                continue
+
+            # Preserve header (task prompt + URL + title + primary search controls)
+            if role == "user":
+                split_pos = txt.find("\n\nStarting page (")
+                head_end = min(len(txt), (split_pos + 520) if split_pos >= 0 else 700)
+            else:
+                head_end = min(len(txt), 450)
+            head = txt[:head_end]
+            body = txt[head_end:]
+            if len(body) < 1400:
+                continue
+
+            n_chunks = min(8, max(5, len(body) // 650))
+            step = max(1, len(body) // n_chunks)
+            overlap = 80
+            chunks: list[str] = []
+            for ci in range(n_chunks):
+                s0 = max(0, ci * step - (overlap if ci > 0 else 0))
+                s1 = len(body) if ci == n_chunks - 1 else min(len(body), (ci + 1) * step)
+                chunks.append(body[s0:s1].strip())
+
+            state_parts = [f"USER GOAL: {user_goal[:400]}", f"HEADER:\n{head[:300]}", "CHUNKS:"]
+            for ci, ch in enumerate(chunks):
+                state_parts.append(f"[CHUNK {ci}]\n{ch}")
+            state_str = "\n\n".join(state_parts)
+
+            q_map: dict[str, dict[str, Any]] = {
+                "top_chunk": dict(
+                    type="choice",
+                    instructions="Which chunk contains the most relevant facts, numbers, links, or controls to accomplish USER GOAL?",
+                    criteria={f"chunk_{ci}": f"[CHUNK {ci}]" for ci in range(len(chunks))},
+                ),
+                "reasoning": dict(type="choice", instructions=REASONING_INSTR, criteria=REASONING_CRITERIA),
+            }
+            if not self.is_v3:
+                q_map["sufficient"] = dict(
+                    type="choice",
+                    instructions="Do the chunks already contain enough concrete facts/numbers to answer USER GOAL right now without more clicks?",
+                    criteria={
+                        "ready": "Yes — answer now.",
+                        "need_more": "No — more browsing/actions needed.",
+                    },
+                )
+            try:
+                ans, s_dec = self.ep.decide(state_str, q_map)
+                probs = (ans.get("top_chunk") or {}).get("probabilities") or {}
+                ranked = sorted(range(len(chunks)), key=lambda ci: -float(probs.get(f"chunk_{ci}", 0.0)))
+                picked: list[int] = []
+                cum_p = 0.0
+                for ci in ranked:
+                    picked.append(ci)
+                    cum_p += float(probs.get(f"chunk_{ci}", 0.0))
+                    if len(picked) >= 3 and (cum_p >= 0.92 or len(picked) >= 4):
+                        break
+                picked.sort()
+                pruned = head + "\n\n[Pruned to top relevant sections]\n" + "\n...\n".join(chunks[ci] for ci in picked)
+                if len(pruned) < len(txt) * 0.82:
+                    if len(self._obs_prune_cache) > 512:
+                        self._obs_prune_cache.clear()
+                    self._obs_prune_cache[key] = pruned
+                    chars_saved += len(txt) - len(pruned)
+                    out_msgs[idx] = dict(m, content=pruned)
+                suff_prob = float(((ans.get("sufficient") or {}).get("probabilities") or {}).get("ready") or 0.0)
+                fresh_dec = dict(
+                    tool="auto", confidence=1.0, margin=1.0, confident=True,
+                    reasoning=ans["reasoning"]["choice"], sufficient_ready_prob=suff_prob,
+                    seconds=s_dec, h31=None, pruned_chars=max(0, len(txt) - len(pruned)),
+                    kept_chunks=picked,
+                )
+            except Exception:
+                pass
+
+        return out_msgs, fresh_dec, chars_saved
 
     def complete_turn(
         self,
@@ -784,10 +1090,13 @@ class PreCogKVRuntime:
         max_tokens: int = 512,
         prefix_at: int = 0,
     ) -> dict[str, Any]:
-        """Full PreCogKV v2/v3 turn: Fast-Path Bypass OR 2-GPU Parallel Pipeline (Turn 1+) OR Mapper / Projector / Reasoning-Aware Main."""
+        """Full PreCogKV v2/v3 turn: Fast-Path Bypass OR Spark DOM Pruner + 2-GPU Parallel Pipeline OR Mapper / Projector / Reasoning-Aware Main."""
         last_is_tool = bool(messages) and messages[-1].get("role") == "tool"
         last_tool_txt = str(messages[-1].get("content", "")) if last_is_tool else ""
         last_tool_len = len(last_tool_txt)
+        user_goal = next((str(m.get("content", "")).splitlines()[0] for m in messages if m.get("role") == "user"), "")
+        if not user_goal:
+            user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
         # 0. Trivial short non-tool Fast-Path Bypass (v2 & v3):
         #    Avoid Decider + /swat overhead on tiny direct chats with no tool catalog and no tool output.
@@ -812,74 +1121,135 @@ class PreCogKVRuntime:
                     seconds_main=s_main,
                 )
 
-        # Fast zero-HTTP structured-document check separating Mapper turns from Parallel-Prefill turns (v2 & v3)
+        # Fast zero-HTTP structured-document / large-observation check separating Mapper turns from Speculative Parallel turns.
+        # Only enter the Mapper gate when the tool output is genuinely large (>= 5,500 chars / ~1,500+ tokens)
+        # where On-Spark CUDA KV Teleportation actually beats Main's prefill; short JSONs stay on Speculative Parallel!
+        long_doc_thresh = 5500 if self.spark_mapper_url else 8000
         is_mapper_candidate = (
             last_is_tool
-            and last_tool_len >= 600
-            and is_structured_payload(last_tool_txt, max(200, last_tool_len // 3))[0]
+            and (
+                (last_tool_len >= long_doc_thresh and is_structured_payload(last_tool_txt, max(200, last_tool_len // 3))[0])
+                or ((self.is_v3 or bool(self.spark_mapper_url)) and last_tool_len >= long_doc_thresh)
+            )
         )
 
-        # A. Warm multi-turn 2-GPU Parallel Pipeline (len >= 5, non-mapper):
-        #    Run lightweight 1-question Spark Decider || Main slots[0] warm_prefill simultaneously!
-        if len(messages) >= 5 and not is_mapper_candidate and last_tool_len < 5500:
-            recent_asst_tools = [
-                tuple(tc.get("function", {}).get("name", "") for tc in (m.get("tool_calls") or []))
-                for m in messages[-5:]
-                if m.get("role") == "assistant" and m.get("tool_calls")
-            ]
-            repeated_tool_loop = len(recent_asst_tools) >= 2 and recent_asst_tools[-1] == recent_asst_tools[-2]
+        # Apply deterministic Spark 4B Bidirectional Pruner ONLY on genuinely bloated (>= 12K chars) observations
+        messages_eff, prune_dec, pruned_saved = self._prune_large_observations(
+            messages, user_goal, skip_last=is_mapper_candidate
+        )
+        eff_last_len = len(str(messages_eff[-1].get("content", ""))) if messages_eff else 0
+        stall = self._stall_level(messages_eff)
 
-            fut_dec = self._par_pool.submit(self.decide_reasoning_only, messages)
-            fut_warm = self._par_pool.submit(self.ep.warm_prefill, messages, tools)
-            d = fut_dec.result()
-            warm_out, s_warm = fut_warm.result()
-            w_pt = int((warm_out.get("usage") or {}).get("prompt_tokens") or 0)
-            if w_pt > 0:
-                self._native_cached_tokens = w_pt
+        low_b = 48 if self.is_v3 else 64
+        med_b = 112 if self.is_v3 else 144
+        high_b = 256 if self.is_v3 else 320
 
-            low_b = 96 if self.is_v3 else 192
-            med_b = 256 if self.is_v3 else 384
-            high_b = 512 if self.is_v3 else 768
-            r_lvl = d["reasoning"]
-            if repeated_tool_loop and r_lvl == "none":
-                budget = low_b
-            elif r_lvl == "none":
-                budget = 0
-            elif r_lvl == "low":
-                budget = low_b
-            elif r_lvl == "medium":
-                budget = med_b
+        def _pick_budget(dec_dict: dict[str, Any]) -> int:
+            r_l = dec_dict["reasoning"]
+            p_n = float(dec_dict.get("none_prob", 1.0 if r_l == "none" else 0.0))
+            if r_l == "none" and p_n >= 0.65:
+                return 0
+            if r_l in ("none", "low"):
+                return low_b
+            return med_b if r_l == "medium" else high_b
+
+        # A. Speculative Parallel / Direct-CUDA Gatekeeper Pipeline (all non-mapper turns, including Turn 1 when Spark CUDA Decider is live):
+        has_fast_spark_dec = bool(getattr(self.ep, "spark_decider_url", ""))
+        if (
+            (len(messages_eff) >= 3 or (has_fast_spark_dec and len(messages_eff) >= 2))
+            and not is_mapper_candidate
+            and last_tool_len < 16000
+        ) or (prune_dec is not None and not is_mapper_candidate):
+            s_spec = 0.0
+            spec_used = False
+            out: dict[str, Any] | None = None
+            s_gen = 0.0
+
+            if prune_dec is not None:
+                d = prune_dec
+                budget = _pick_budget(d)
+            elif stall == 0 and eff_last_len < 600 and getattr(self.ep, "spark_decider_url", ""):
+                # Ultra-fast direct Spark CUDA Decider (~49 ms): avoid speculative abort penalty on short turns!
+                d = self.decide_reasoning_only(messages_eff)
+                budget = _pick_budget(d)
+            elif stall == 0:
+                cancel_ev = threading.Event()
+                fut_dec = self._par_pool.submit(self.decide_reasoning_only, messages_eff)
+                fut_main = self._par_pool.submit(
+                    self.ep.chat_completions_speculative,
+                    messages_eff, cancel_ev, tools, 0, max_tokens, 0.0,
+                )
+                d = fut_dec.result()
+                budget = _pick_budget(d)
+                if budget > 0:
+                    cancel_ev.set()
+                try:
+                    spec_out, s_spec, aborted = fut_main.result()
+                    if budget == 0 and not aborted and spec_out is not None:
+                        out = spec_out
+                        spec_used = True
+                except Exception:
+                    out = None
+                    spec_used = False
             else:
-                budget = high_b
+                if eff_last_len >= 600:
+                    fut_dec = self._par_pool.submit(self.decide_reasoning_only, messages_eff)
+                    fut_warm = self._par_pool.submit(self.ep.warm_prefill, messages_eff, tools)
+                    d = fut_dec.result()
+                    try:
+                        warm_out, s_spec = fut_warm.result()
+                        w_pt = int((warm_out.get("usage") or {}).get("prompt_tokens") or 0)
+                        if w_pt > 0:
+                            self._native_cached_tokens = w_pt
+                    except Exception:
+                        pass
+                else:
+                    d = self.decide_reasoning_only(messages_eff)
+                budget = _pick_budget(d)
 
-            out, s_gen = self.ep.chat_completions(
-                messages=messages, tools=tools, enable_thinking=(budget > 0),
-                reasoning_budget=budget, max_tokens=max_tokens,
-            )
+            if stall == 1 and budget < low_b:
+                budget = low_b
+            elif stall >= 2 and budget < med_b:
+                budget = med_b
+
+            if out is None:
+                temp = 0.25 if stall >= 2 else 0.0
+                pres_think = False if stall >= 2 else None
+                out, s_gen = self.ep.chat_completions(
+                    messages=messages_eff, tools=tools, enable_thinking=True,
+                    reasoning_budget=budget, max_tokens=max_tokens,
+                    temperature=temp, preserve_thinking=pres_think,
+                )
             u_pt = int((out.get("usage") or {}).get("prompt_tokens") or 0)
             if u_pt > 0:
                 self._native_cached_tokens = u_pt
             msg = out["choices"][0]["message"]
             d_clean = {k: v for k, v in d.items() if k != "h31"}
-            d_clean["parallel_warm_s"] = round(s_warm, 3)
-            d_clean["parallel_saved_s"] = round(min(d["seconds"], s_warm), 3)
+            d_clean["parallel_warm_s"] = round(s_spec, 3)
+            d_clean["parallel_saved_s"] = round(min(d["seconds"], s_spec), 3)
+            d_clean["speculative_hit"] = spec_used
+            if pruned_saved > 0:
+                d_clean["pruned_chars"] = pruned_saved
+            if stall > 0:
+                d_clean["stall_level"] = stall
             return dict(
                 path="precog_decider_fast" if budget == 0 else "reasoning_aware_main",
                 calls=msg.get("tool_calls") or [],
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
                 usage=out.get("usage"),
+                timings=out.get("timings"),
                 decider=d_clean,
-                seconds_main=s_warm + s_gen,
+                seconds_main=s_spec + s_gen,
             )
 
-        # B. Turn 1..4 Parallel 2-GPU Prefill Overlap (v2 & v3, non-mapper):
-        #    Overlap full Decider (action + reasoning + H31) with Main's native warm_prefill from Turn 1!
+        # B. Turn 1 (or Mapper-candidate turn): Parallel 2-GPU Prefill Overlap (v2 & v3, non-mapper)
         s_warm_t1 = 0.0
         warm_t1_ok = False
-        if self.parallel_turn1 and not is_mapper_candidate:
-            fut_dec = self._par_pool.submit(self.decide, messages, tools)
-            fut_warm = self._par_pool.submit(self.ep.warm_prefill, messages, tools)
+        want_warm_t1 = (eff_last_len >= 600) or (bool(tools) and len(tools) >= 4)
+        if self.parallel_turn1 and not is_mapper_candidate and want_warm_t1:
+            fut_dec = self._par_pool.submit(self.decide, messages_eff, tools)
+            fut_warm = self._par_pool.submit(self.ep.warm_prefill, messages_eff, tools)
             d = fut_dec.result()
             try:
                 warm_out, s_warm_t1 = fut_warm.result()
@@ -890,14 +1260,13 @@ class PreCogKVRuntime:
             except Exception:
                 warm_t1_ok = False
         else:
-            d = self.decide(messages, tools)
+            d = self.decide(messages_eff, tools)
 
+        messages = messages_eff
         chosen = d["tool"]
         user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
-        # 1. If latest message is a large structured tool payload AND Decider is ready to answer (`chosen == "no_tool"`):
-        #    -> Structured KV Mapper! (When `chosen != "no_tool"`, e.g. multi-city tool chains C08/C11,
-        #       keep the turn on the tool-calling path so the next tool call is never swallowed.)
+        # 1. Large tool output + ready to answer (`chosen == "no_tool"`) -> KV Mapper (structured, or general >= 1800 tok on v3)
         can_map = (
             chosen == "no_tool"
             and d["confident"]
@@ -908,30 +1277,25 @@ class PreCogKVRuntime:
         if can_map:
             t_txt = str(messages[-1].get("content", ""))
             t_cnt = len(self.ep.tokenize("main", t_txt))
-            # Only pay /swat re-prefill if /swat's rolling cache is already warm OR the fresh tool payload is large enough
-            # (>= 1500 tokens) to beat incremental prefill on Main's warm native KV slot.
-            swat_gap = max(0, self._native_cached_tokens - self._swat_rolling_tokens)
-            worth_mapping = (swat_gap <= 1500) or (t_cnt >= 1500)
             is_struct, gate_reason = is_structured_payload(t_txt, t_cnt)
-            if is_struct and worth_mapping:
+            if is_struct or ((self.is_v3 or bool(self.spark_mapper_url)) and t_cnt >= 1600):
                 m_res = self.run_mapper(messages, tools, t_txt, user_goal, max_tokens=max_tokens, prefix_at=prefix_at)
                 if m_res is not None:
                     m_res["decider"] = {k: v for k, v in d.items() if k != "h31"}
-                    m_res["format_gate"] = {"structured": True, "reason": gate_reason, "tokens": t_cnt}
+                    m_res["format_gate"] = {"structured": is_struct, "reason": gate_reason if is_struct else "general_long_spark", "tokens": t_cnt}
                     return m_res
 
-        # 2. Reasoning-aware policy ("knowing when to doubt") + P2 URL-presence guard:
-        #    When Decider is uncertain OR explicitly flags high reasoning (or medium on non-confident/no_tool turns),
-        #    OR when the user explicitly provided a URL while a fetch tool exists and Decider suggested no_tool ->
-        #    Decider steps back and Main pauses to study with calibrated thinking!
-        #    For PreCogKV v3, when Decider is confident (>=0.80) in a specific tool call (chosen != no_tool)
-        #    and reasoning != "high", Projector v3 steers directly at think=0!
+        # 2. Turn-1 smart planning + Reasoning-aware policy:
+        #    On Turn 1 of an open-ended multi-tool session (len(tools) >= 3, no tool outputs yet),
+        #    unless Decider is very confident (>= 0.92) in a direct 0-think call, grant a compact planning budget (low_b)
+        #    so the agent chooses the right initial strategy instead of wasting 8+ recovery turns!
         url_guarded = _needs_url_fetch_guard(messages, tools, chosen)
-        # Decider has two orthogonal heads: `action` (which tool) and `reasoning` (how much thinking).
-        # If Decider explicitly says `reasoning == "none"`, NEVER force unlimited thinking (`budget=-1`) just
-        # because action probability is split across similar browser tools — let Main pick the tool directly
-        # on its warm native KV cache at think=0 (`precog_decider_fast`)!
-        # Detect repeated same-tool calls in the last 2 assistant turns (prevents think=0 retry loops)
+        t1_needs_plan = (
+            bool(tools)
+            and len(tools) >= 3
+            and not any(m.get("role") == "tool" for m in messages)
+            and (d["confidence"] < 0.92 or d["reasoning"] != "none")
+        )
         recent_asst_tools = [
             tuple(tc.get("function", {}).get("name", "") for tc in (m.get("tool_calls") or []))
             for m in messages[-5:]
@@ -941,6 +1305,7 @@ class PreCogKVRuntime:
 
         if (
             not url_guarded
+            and not t1_needs_plan
             and self.respect_reasoning
             and not d["confident"]
             and d["reasoning"] == "none"
@@ -948,7 +1313,7 @@ class PreCogKVRuntime:
             and not repeated_tool_loop
         ):
             out, s_main = self.ep.chat_completions(
-                messages=messages, tools=tools, enable_thinking=False,
+                messages=messages, tools=tools, enable_thinking=True,
                 reasoning_budget=0, max_tokens=max_tokens,
             )
             u_pt = int((out.get("usage") or {}).get("prompt_tokens") or 0)
@@ -965,19 +1330,21 @@ class PreCogKVRuntime:
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
+                timings=out.get("timings"),
                 decider=d_clean,
                 seconds_main=s_warm_t1 + s_main,
             )
 
         need_think = (
-            not d["confident"]
+            t1_needs_plan
+            or not d["confident"]
             or repeated_tool_loop
             or d["reasoning"] == "high"
             or (d["reasoning"] == "medium" and (chosen == "no_tool" or d["confidence"] < 0.80))
             or (d["reasoning"] == "low" and chosen == "no_tool")
         )
         if url_guarded or (self.respect_reasoning and need_think):
-            budget = 128 if url_guarded else (160 if d["reasoning"] == "none" else REASONING_BUDGETS.get(d["reasoning"], 256))
+            budget = low_b if (url_guarded or d["reasoning"] in ("none", "low")) else (med_b if d["reasoning"] == "medium" else high_b)
             out, s_main = self.ep.chat_completions(
                 messages=messages, tools=tools, enable_thinking=True,
                 reasoning_budget=budget, max_tokens=max_tokens,
@@ -997,6 +1364,7 @@ class PreCogKVRuntime:
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
                 usage=out.get("usage"),
+                timings=out.get("timings"),
                 decider=d_clean,
                 seconds_main=s_warm_t1 + s_main,
             )
@@ -1011,7 +1379,7 @@ class PreCogKVRuntime:
         )
         if native_already_warm:
             out, s_main = self.ep.chat_completions(
-                messages=messages, tools=tools, enable_thinking=False,
+                messages=messages, tools=tools, enable_thinking=True,
                 reasoning_budget=0, max_tokens=max_tokens,
             )
             u_pt = int((out.get("usage") or {}).get("prompt_tokens") or 0)
@@ -1028,6 +1396,7 @@ class PreCogKVRuntime:
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
+                timings=out.get("timings"),
                 decider=d_clean,
                 seconds_main=s_warm_t1 + s_main,
             )

@@ -88,6 +88,30 @@ USER_TASK = (
 )
 
 
+WV_DUAL_SYSTEM = (
+    "You are an expert web research agent driving a live Ardia Chromium browser via CDP tools. "
+    "Use open_url and run_js (returning compact JSON) to verify exact live numbers on each page. "
+    "Keep tool calls minimal, direct, and accurate."
+)
+
+WV_DUAL_TASK = (
+    "Answer these two live WebVoyager research tasks using the Ardia browser and return one concise Markdown summary table:\n"
+    "1. Open 'https://github.com/pricing' and use run_js (or the page text) to find the exact GitHub Packages storage included in the Team plan vs the Enterprise plan, and compute how much more storage Enterprise includes over Team.\n"
+    "2. Open 'https://huggingface.co/datasets?modality=modality:audio&sort=downloads' and use run_js to extract the top 3 most downloaded audio datasets (dataset repo id and downloads count) and identify the #1 most downloaded audio dataset.\n"
+    "3. Immediately reply with a concise Markdown table summarizing both verified answers and exact figures."
+)
+
+WV_GH_SYSTEM = (
+    "You are an expert web research agent driving a live Ardia Chromium browser via CDP tools. "
+    "Navigate to the target page, extract the exact figures cleanly with open_url or run_js, and answer concisely."
+)
+
+WV_GH_TASK = (
+    "Find out how much more GitHub Packages storage the Enterprise version has over Team in GitHub Pricing "
+    "(https://github.com/pricing). Open the pricing page, inspect the GitHub Packages storage limits for Team "
+    "and Enterprise, and reply with a concise comparison table and exact difference in GB."
+)
+
 def _strip_untrusted(txt: str) -> str:
     lines = []
     for ln in txt.splitlines():
@@ -197,22 +221,36 @@ def call_llm(
     return body, rh, dt
 
 
-def run_episode(model_id: str, mode: str, out_dir: Path, max_turns: int = 12) -> dict[str, Any]:
+def run_episode(
+    model_id: str,
+    mode: str,
+    out_dir: Path,
+    max_turns: int = 12,
+    preset: str = "amazon",
+) -> dict[str, Any]:
     bypass = (mode == "vanilla")
     sess_dir = out_dir / f"ardia_sess_{mode}"
     driver = ArdiaCDPDriver(sess_dir)
     video_path = out_dir / f"ardia_raw_{mode}.webm"
 
-    # Open blank page in a fresh Ardia tab first, then start native Ardia CDP recording
-    driver.call_tool("open_url", {"url": "https://www.amazon.com/"})
+    start_url = "https://github.com/" if preset in ("webvoyager_dual", "webvoyager_github") else "https://www.amazon.com/"
+    if preset == "webvoyager_dual":
+        sys_prompt, user_task = WV_DUAL_SYSTEM, WV_DUAL_TASK
+    elif preset == "webvoyager_github":
+        sys_prompt, user_task = WV_GH_SYSTEM, WV_GH_TASK
+    else:
+        sys_prompt, user_task = SYSTEM_PROMPT, USER_TASK
+
+    # Open starting page in a fresh Ardia tab first, then start native Ardia CDP recording
+    driver.call_tool("open_url", {"url": start_url})
     time.sleep(1.0)
     t_ep0 = time.monotonic()
     rec_msg = driver.start_recording(video_path)
     print(f"[{mode.upper():7s}] Ardia record: {rec_msg}", flush=True)
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": USER_TASK},
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_task},
     ]
 
     events: list[dict[str, Any]] = [{"t": 0.0, "kind": "start", "label": "Task received (Ardia CDP)", "path": mode}]
@@ -267,8 +305,19 @@ def run_episode(model_id: str, mode: str, out_dir: Path, max_turns: int = 12) ->
                     parsed_a = {"raw": str(raw_a)[:200]}
                 call_details.append({"name": fn_name, "args": parsed_a})
 
+            timings = body.get("timings") or {}
+            spec = pk.get("speculative") or {}
+            comp_toks = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+            if spec.get("tok_per_sec"):
+                decode_tps = round(float(spec["tok_per_sec"]), 1)
+            elif timings.get("predicted_per_second"):
+                decode_tps = round(float(timings["predicted_per_second"]), 1)
+            else:
+                decode_tps = round(comp_toks / max(dt_llm, 0.05), 1) if comp_toks > 0 else 0.0
+
             events.append({
                 "t": round(t_req_end, 3),
+                "t_start": round(t_req_start, 3),
                 "kind": "llm_done",
                 "turn": turn,
                 "dt_llm": round(dt_llm, 3),
@@ -277,12 +326,16 @@ def run_episode(model_id: str, mode: str, out_dir: Path, max_turns: int = 12) ->
                 "call_details": call_details,
                 "decider": pk.get("decider") or None,
                 "reasoning_chars": len(reasoning),
-                "reasoning_text": reasoning[:600],
-                "content_preview": content[:400],
+                "reasoning_text": reasoning[:1800],
+                "content_preview": content[:1200],
                 "mapped_tokens": int(pk.get("mapped_tokens") or 0),
+                "decode_tps": decode_tps,
+                "completion_tokens": comp_toks,
+                "timings": timings or None,
+                "speculative": spec or None,
                 "usage": usage,
                 "label": (
-                    f"Turn {turn} ({dt_llm:.2f}s) [{swat_path}] -> "
+                    f"Turn {turn} ({dt_llm:.2f}s, {decode_tps:.0f} tok/s) [{swat_path}] -> "
                     + (", ".join(c["function"]["name"] for c in calls) if calls else "FINAL COMPARISON")
                 ),
             })
@@ -312,8 +365,12 @@ def run_episode(model_id: str, mode: str, out_dir: Path, max_turns: int = 12) ->
                 dt_tool = time.monotonic() - t_t0
                 total_tool_s += dt_tool
                 low_out = out_txt.lower()
-                if "enter the characters you see below" in low_out or "make sure you're not a robot" in low_out:
-                    print(f"[{mode.upper()}] AMAZON_CAPTCHA_DETECTED on turn {turn}! Stopping cleanly.", flush=True)
+                if (
+                    "enter the characters you see below" in low_out
+                    or "make sure you're not a robot" in low_out
+                    or "/checkpoint/continue" in low_out
+                ):
+                    print(f"[{mode.upper()}] ANTI_BOT_GATE_DETECTED on turn {turn}! Stopping cleanly.", flush=True)
                     return {"mode": mode, "captcha_blocked": True, "events": events}
                 t_after_tool = time.monotonic() - t_ep0
                 events.append({
@@ -370,12 +427,13 @@ def main() -> None:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--max-turns", type=int, default=16)
     ap.add_argument("--only", choices=["both", "precog", "vanilla"], default="both")
+    ap.add_argument("--preset", choices=["amazon", "webvoyager_dual", "webvoyager_github"], default="amazon")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.only in ("both", "precog"):
-        res_precog = run_episode(args.model, "precog", out_dir, max_turns=args.max_turns)
+        res_precog = run_episode(args.model, "precog", out_dir, max_turns=args.max_turns, preset=args.preset)
         if res_precog.get("captcha_blocked"):
             return
     else:
@@ -384,7 +442,7 @@ def main() -> None:
     if args.only in ("both", "vanilla"):
         if args.only == "both":
             time.sleep(2.5)
-        res_vanilla = run_episode(args.model, "vanilla", out_dir, max_turns=args.max_turns)
+        res_vanilla = run_episode(args.model, "vanilla", out_dir, max_turns=args.max_turns, preset=args.preset)
         if res_vanilla.get("captcha_blocked"):
             return
     else:

@@ -146,7 +146,7 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             probe_msgs = sys_msgs + [{"role": "user", "content": "hi"}]
             prep = runtime.ep.swat("main", dict(
                 op="prepare_chat",
-                chat=dict(messages=probe_msgs, tools=tools, temperature=0, chat_template_kwargs=dict(enable_thinking=False)),
+                chat=dict(messages=probe_msgs, tools=tools, temperature=0, chat_template_kwargs=dict(enable_thinking=True)),
             ))
             prompt = prep["prompt"]
             u_pos = prompt.rfind("<|im_start|>user\n")
@@ -302,6 +302,8 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             }
             if res.get("usage"):
                 resp_obj["usage"] = res["usage"]
+            if res.get("timings"):
+                resp_obj["timings"] = res["timings"]
             self._send_json(200, resp_obj, extra_headers={"X-SWAT-Applied": path_tag})
 
         def log_message(self, fmt: str, *args) -> None:

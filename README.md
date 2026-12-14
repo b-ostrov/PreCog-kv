@@ -1,4 +1,4 @@
-# PreCogKV (`precog-kv-llama` v1.2 — v1.0 / v2.0 / v3.0)
+# PreCogKV (`precog-kv-llama` v1.3 — v1.0 / v2.0 / v3.0)
 
 **Precognitive KV-Cache Injection, Latent Prefill Teleportation & 2-GPU Parallel Pipelining for `llama.cpp`** — runs on **both single-machine setups** (1 Mac / 1 Linux GPU) **and multi-node Dual-RDMA clusters** (e.g. Mac Studio M3 Ultra + M2 Ultra TB4 `rdma-anywhere` + NVIDIA DGX Spark GB10 MCDMA RoCEv2).
 
@@ -65,6 +65,25 @@ Agentic workflows on large hybrid reasoning models hit two severe bottlenecks:
 <p align="center">
   <img src="assets/chart_offline_verification.png" alt="Real llama-server Q4_K_XL Component Verification" width="760">
 </p>
+
+---
+
+## What's New in `v1.3.0` (On-Spark GB10 CUDA KV Teleportation, Unified `slots[0]` SWAT MTP & Direct Spark CUDA Decider)
+
+<p align="center">
+  <img src="assets/chart_precog_v13_onspark_matlab.png" alt="PreCogKV v1.3 — On-Spark GB10 CUDA KV Teleportation, Unified SWAT MTP & Live Ardia Browsing" width="840">
+</p>
+
+- **On-Spark GB10 CUDA KV Teleportation (`precog_kv/spark_mapper_daemon.py`):** Offloads 8-layer Decider extraction (`/dev/shm` RAM-disk, zero RPC), `NativeMapperV3` / `MapperV7` forward, FP16 Tensor Core RoPE + Walsh-Hadamard rotation, and **pinned UMA staging (`pin_memory=True`: `882 ms → 4–6 ms`, `147×` faster!)** directly onto DGX Spark GB10 CUDA, streaming raw packed FP16 KV over 10GbE at **`1,150 MB/s`** (`cos = 0.999998` bit-identical to local M3):
+  - **`Qwen3.8-122B` (v2):** **`2.22×`** faster end-to-end vs Vanilla on ~2.9K-token document synthesis (`3.18s` vs `7.05s`) with verified multi-turn `keep_in_slot=True` persistence (`Turn 2: 1.71s`).
+  - **`Qwen4-35B-A3B` (v3):** **`1.45×`** faster vs Vanilla (`2.57s` vs `3.72s`) and **`1.51×`** faster than Local M3+RPC Mapper (`3.87s → 2.57s`).
+- **Unified `slots[0]` SWAT + GPU-Sampled MTP (`4.6×–4.7×` Decode Speedup):** Fixed GPU backend `top_k` sampled-candidate handling inside `/internal/swat` + uniform `enable_thinking: True` prefix across turns (`f_keep = 0.996–1.000`):
+  - **`Qwen4-35B-A3B`:** `26.5 → 121.1 tok/s` (**`4.57×`**, `95.8%` MTP accept)
+  - **`Qwen3.8-122B` (M3+M2 800 GB/s Dual-RDMA):** `16.0 → 75.9 tok/s` (**`4.74×`**, `95.8%` MTP accept)
+- **Direct Spark Native CUDA Decider (`PRECOG_SPARK_DECIDER_URL`, `47–51 ms`):** Routes `/v1/decisions` directly to native CUDA `llama-server` on Spark (`49 ms` warm, `-np 8 -c 65536` NIMBLE `4.71×` batch speedup), plus calibrated `p_none >= 0.65` gating, domain-agnostic `_stall_level` loop recovery, and `timings` forwarding in `proxy.py`.
+- **Official WebVoyager 5-Task Pilot (`Ardia CDP`):**
+  - **`v3 (Qwen4-35B)`:** **5/5 (100%) OK vs 4/5 Vanilla** (`65.4s` vs `89.7s` baseline Vanilla = `1.37×`, **`5.5×` fewer `<think>` chars**).
+  - **`v2 (Qwen3.8-122B)`:** **`164.5s` vs `210.6s` Opt Vanilla (`1.28×`) / `220.0s` Baseline (`1.34×`)**, with **`GitHub--3` hitting `3.56×` LLM (`9.8s` vs `34.8s`)** and **`2.95×` LLM (`44.4s` vs `130.9s`)** on live multi-site Ardia browsing.
 
 ---
 
