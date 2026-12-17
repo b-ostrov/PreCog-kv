@@ -63,11 +63,11 @@ def _tool_summary(t: dict[str, Any]) -> str:
 
 def _decider_context(
     messages: list[dict[str, Any]],
-    max_tool_chars: int = 750,
+    max_tool_chars: int = 2400,
     max_system_chars: int = 300,
     max_user_chars: int = 850,
     max_recent_messages: int = 4,
-    max_total_chars: int = 2200,
+    max_total_chars: int = 4800,
 ) -> str:
     """Build compact, bounded conversation state for the non-causal 4B Decider (guaranteed << 8192 tokens)."""
     sys_msgs = [m for m in messages if m.get("role") == "system"]
@@ -95,10 +95,11 @@ def _decider_context(
             raw_c = str(m.get("content", ""))
             limit = max_tool_chars if idx == last_tool_idx else min(400, max_tool_chars)
             if len(raw_c) > limit:
+                half = limit // 2
                 c = (
-                    raw_c[:limit]
-                    + f"\n[TRUNCATED: showing {limit} of {len(raw_c)} chars — "
-                    + "call the tool again with next offset/page if more data is needed]"
+                    raw_c[:half]
+                    + f"\n[... middle omitted for preview; full {len(raw_c)}-char tool output is already received ...]\n"
+                    + raw_c[-half:]
                 )
             else:
                 c = raw_c
@@ -516,6 +517,7 @@ class PreCogKVRuntime:
                 return dict(
                     path="precog_mapper_spark",
                     calls=calls,
+                    finish_reason=o.get("finish_reason"),
                     content=clean,
                     raw=raw,
                     mapped_tokens=s_cnt_map,
@@ -618,6 +620,7 @@ class PreCogKVRuntime:
             return dict(
                 path="precog_mapper",
                 calls=calls,
+                finish_reason=o.get("finish_reason"),
                 content=clean,
                 raw=raw,
                 mapped_tokens=cnt_map,
@@ -765,6 +768,7 @@ class PreCogKVRuntime:
         return dict(
             path="precog_mapper",
             calls=calls,
+            finish_reason=o.get("finish_reason"),
             content=clean,
             raw=raw,
             mapped_tokens=cnt - self.mapper_tail,
@@ -915,6 +919,7 @@ class PreCogKVRuntime:
         return dict(
             path="precog_projector",
             calls=calls,
+            finish_reason=o.get("finish_reason"),
             content=clean,
             raw=raw,
             seconds_total=time.monotonic() - t0,
@@ -1091,6 +1096,8 @@ class PreCogKVRuntime:
         prefix_at: int = 0,
     ) -> dict[str, Any]:
         """Full PreCogKV v2/v3 turn: Fast-Path Bypass OR Spark DOM Pruner + 2-GPU Parallel Pipeline OR Mapper / Projector / Reasoning-Aware Main."""
+        # SWAT accepts up to 2048 tokens. Native generation supports the requested budget.
+        swat_max_tokens = min(max_tokens, 2048) if max_tokens > 0 else 2048
         last_is_tool = bool(messages) and messages[-1].get("role") == "tool"
         last_tool_txt = str(messages[-1].get("content", "")) if last_is_tool else ""
         last_tool_len = len(last_tool_txt)
@@ -1114,9 +1121,11 @@ class PreCogKVRuntime:
                 return dict(
                     path="precog_fast_bypass",
                     calls=msg.get("tool_calls") or [],
+                    finish_reason=out["choices"][0].get("finish_reason"),
                     content=(msg.get("content") or "").strip(),
                     reasoning_content=msg.get("reasoning_content") or "",
                     usage=out.get("usage"),
+                    timings=out.get("timings"),
                     decider={"tool": "bypass", "confidence": 1.0, "reasoning": "auto", "seconds": 0.0},
                     seconds_main=s_main,
                 )
@@ -1127,10 +1136,8 @@ class PreCogKVRuntime:
         long_doc_thresh = 5500 if self.spark_mapper_url else 8000
         is_mapper_candidate = (
             last_is_tool
-            and (
-                (last_tool_len >= long_doc_thresh and is_structured_payload(last_tool_txt, max(200, last_tool_len // 3))[0])
-                or ((self.is_v3 or bool(self.spark_mapper_url)) and last_tool_len >= long_doc_thresh)
-            )
+            and last_tool_len >= long_doc_thresh
+            and is_structured_payload(last_tool_txt, max(200, last_tool_len // 3))[0]
         )
 
         # Apply deterministic Spark 4B Bidirectional Pruner ONLY on genuinely bloated (>= 12K chars) observations
@@ -1236,6 +1243,7 @@ class PreCogKVRuntime:
             return dict(
                 path="precog_decider_fast" if budget == 0 else "reasoning_aware_main",
                 calls=msg.get("tool_calls") or [],
+                finish_reason=out["choices"][0].get("finish_reason"),
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
                 usage=out.get("usage"),
@@ -1267,9 +1275,18 @@ class PreCogKVRuntime:
         chosen = d["tool"]
         user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
-        # 1. Large tool output + ready to answer (`chosen == "no_tool"`) -> KV Mapper (structured, or general >= 1800 tok on v3)
+        # 1. Large tool output + ready to answer (`chosen == "no_tool"`) -> KV Mapper (structured, or general >= 1600 tok on Spark)
+        #    Guard: if a large non-error tool output just arrived from tool X and Decider tries to re-call X
+        #    solely because preview omitted the middle, never duplicate-call X — route to Mapper directly!
+        last_tool_name = str(messages[-1].get("name", "")) if (messages and messages[-1].get("role") == "tool") else ""
+        redundant_same_tool = (
+            is_mapper_candidate
+            and bool(last_tool_name)
+            and chosen == last_tool_name
+            and '"error"' not in last_tool_txt[:400].lower()
+        )
         can_map = (
-            chosen == "no_tool"
+            (chosen == "no_tool" or redundant_same_tool)
             and d["confident"]
             and (not self.respect_reasoning or d["reasoning"] not in ("medium", "high"))
             and bool(messages)
@@ -1279,9 +1296,27 @@ class PreCogKVRuntime:
             t_txt = str(messages[-1].get("content", ""))
             t_cnt = len(self.ep.tokenize("main", t_txt))
             is_struct, gate_reason = is_structured_payload(t_txt, t_cnt)
-            if is_struct or ((self.is_v3 or bool(self.spark_mapper_url)) and t_cnt >= 1600):
-                m_res = self.run_mapper(messages, tools, t_txt, user_goal, max_tokens=max_tokens, prefix_at=prefix_at)
+            if is_struct:
+                m_res = self.run_mapper(messages, tools, t_txt, user_goal, max_tokens=swat_max_tokens, prefix_at=prefix_at)
                 if m_res is not None:
+                    if m_res.get("finish_reason") == "length" and max_tokens != swat_max_tokens:
+                        out, s_main = self.ep.chat_completions(
+                            messages=messages, tools=tools, enable_thinking=True,
+                            reasoning_budget=_pick_budget(d), max_tokens=max_tokens,
+                        )
+                        choice = out["choices"][0]
+                        msg = choice["message"]
+                        m_res.update(
+                            path="precog_mapper_native_completion",
+                            calls=msg.get("tool_calls") or [],
+                            content=(msg.get("content") or "").strip(),
+                            reasoning_content=msg.get("reasoning_content") or "",
+                            finish_reason=choice.get("finish_reason"),
+                            usage=out.get("usage"),
+                            timings=out.get("timings"),
+                            speculative=None,
+                            seconds_main=m_res["seconds_main"] + s_main,
+                        )
                     m_res["decider"] = {k: v for k, v in d.items() if k != "h31"}
                     m_res["format_gate"] = {"structured": is_struct, "reason": gate_reason if is_struct else "general_long_spark", "tokens": t_cnt}
                     return m_res
@@ -1328,6 +1363,7 @@ class PreCogKVRuntime:
             return dict(
                 path="precog_decider_fast",
                 calls=msg.get("tool_calls") or [],
+                finish_reason=out["choices"][0].get("finish_reason"),
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
@@ -1362,6 +1398,7 @@ class PreCogKVRuntime:
                 path="reasoning_aware_main",
                 url_guard_triggered=url_guarded,
                 calls=msg.get("tool_calls") or [],
+                finish_reason=out["choices"][0].get("finish_reason"),
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
                 usage=out.get("usage"),
@@ -1394,6 +1431,7 @@ class PreCogKVRuntime:
             return dict(
                 path="precog_decider_fast",
                 calls=msg.get("tool_calls") or [],
+                finish_reason=out["choices"][0].get("finish_reason"),
                 content=(msg.get("content") or "").strip(),
                 reasoning_content="",
                 usage=out.get("usage"),
@@ -1403,12 +1441,14 @@ class PreCogKVRuntime:
             )
 
         #    Otherwise -> Steering Projector (16 virtual QSA KV slots, zero text, zero disk I/O, think=0!)
-        proj_max_tokens = min(max_tokens, 640) if chosen != "no_tool" else max_tokens
+        proj_max_tokens = min(swat_max_tokens, 640) if chosen != "no_tool" else swat_max_tokens
         p_res = self.run_projector(
             messages, tools, chosen, d["confidence"], d["margin"],
             max_tokens=proj_max_tokens, prefix_at=prefix_at, dec_vec=d.get("h31"),
         )
-        if chosen != "no_tool" and not p_res.get("calls"):
+        if (chosen != "no_tool" and not p_res.get("calls")) or (
+            p_res.get("finish_reason") == "length" and max_tokens != proj_max_tokens
+        ):
             out, s_main = self.ep.chat_completions(
                 messages=messages, tools=tools, enable_thinking=True,
                 reasoning_budget=128, max_tokens=max_tokens,
@@ -1421,9 +1461,12 @@ class PreCogKVRuntime:
                 path="reasoning_aware_main",
                 projector_fallback=True,
                 calls=msg.get("tool_calls") or [],
+                finish_reason=out["choices"][0].get("finish_reason"),
                 content=(msg.get("content") or "").strip(),
                 reasoning_content=msg.get("reasoning_content") or "",
                 decider={k: v for k, v in d.items() if k != "h31"},
+                usage=out.get("usage"),
+                timings=out.get("timings"),
                 seconds_main=s_main,
             )
         p_res["decider"] = {k: v for k, v in d.items() if k != "h31"}

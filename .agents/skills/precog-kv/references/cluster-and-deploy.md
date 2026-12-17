@@ -28,6 +28,10 @@
    - `common/chat.cpp` (`common_chat_template_direct_apply_impl`): maps unsupported effort strings (`medium -> high`, `xhigh -> high`, `none -> off`/strip) based on `tmpl.source()`, resolves `enable_thinking` vs `reasoning_effort` conflicts, and retries without `reasoning_effort` if an unfamiliar Jinja template raises a reasoning/thinking exception.
    - `tools/server/server-common.cpp`: keeps `enable_thinking` and `reasoning_effort` consistent on ingress.
    - `tools/server/server-models.cpp` (`GET /models/max-context` & `POST /models/config`): only reports `supports_reasoning_effort: true` for templates without `enable_thinking` that explicitly accept `'medium'` (e.g. `gpt-oss`), preventing the Web UI from writing invalid `{"reasoning_effort":"medium"}` overrides when users change `ctx_size`.
+4. **Native C++ Compute Controller & Engine Planner (`tools/server/server-precog-planner.h`, B+C)**:
+   - Hot-reloaded via `"native_planner"` in `$LLAMA_SWAT_DIR/.authorization.json` (zero restart to tune budgets/thresholds/Mapper opt-in).
+   - Calls Spark CUDA Decider directly (`:18093` for Qwen4, `:18092` for Qwen3.8, `~70 ms`), falls back to paired local child Decider, runs parallel `std::async` warm-prefill on long suffixes (`>= 900` chars), applies safety guards (`p_none_low`, `math_after_tool`, `stall_1/2`), injects `X-SWAT-Bypass: 1` for native zero-Python SSE streaming, emits `X-PreCog-*` headers, and serves live telemetry at `GET /precog/stats`.
+   - Deploy note on M3: whenever deploying a newly built `llama-server` or `libllama-server-impl.dylib` from M2 to M3, run `install_name_tool` to repoint `/opt/homebrew/opt/openssl@3/lib/lib{ssl,crypto}.3.dylib` to `@loader_path/lib{ssl,crypto}.3.dylib`, add `@executable_path` / `@loader_path` rpath, and ad-hoc `codesign --force -s -`.
 
 ## 3. Build & Atomic Deploy Procedure (`M2 -> M3`)
 
