@@ -998,10 +998,20 @@ class PreCogKVRuntime:
             if skip_last and idx == last_idx:
                 continue
             txt = str(m.get("content", ""))
-            # Only prune genuinely bloated observations (>= 12,000 chars) so normal tool outputs keep 100% of refs/IDs!
-            if role == "user" and len(txt) < 12000:
+            # Only prune genuinely bloated browser DOM/accessibility snapshots (>= 12,000 chars);
+            # never truncate general prose RAG documents where dropping 60% of chunks loses target facts!
+            if len(txt) < 12000:
                 continue
-            if role == "tool" and len(txt) < 12000:
+            head_probe = txt[:2500]
+            is_dom_snapshot = (
+                "\nStarting page (" in head_probe
+                or "Starting page (" in head_probe
+                or "Interactive elements" in head_probe
+                or "[@e" in txt[:6000]
+                or "ref=e" in txt[:6000]
+                or (txt[:6000].count("- button ") + txt[:6000].count("- link ") >= 6)
+            )
+            if not is_dom_snapshot:
                 continue
 
             key = hashlib.sha256(f"{user_goal[:240]}\n{txt}".encode("utf-8")).hexdigest()[:20]
@@ -1077,9 +1087,12 @@ class PreCogKVRuntime:
                     chars_saved += len(txt) - len(pruned)
                     out_msgs[idx] = dict(m, content=pruned)
                 suff_prob = float(((ans.get("sufficient") or {}).get("probabilities") or {}).get("ready") or 0.0)
+                r_probs = (ans.get("reasoning") or {}).get("probabilities") or {}
+                none_prob = float(r_probs.get("none", 1.0 if ans["reasoning"]["choice"] == "none" else 0.0))
                 fresh_dec = dict(
                     tool="auto", confidence=1.0, margin=1.0, confident=True,
-                    reasoning=ans["reasoning"]["choice"], sufficient_ready_prob=suff_prob,
+                    reasoning=ans["reasoning"]["choice"], none_prob=none_prob,
+                    sufficient_ready_prob=suff_prob,
                     seconds=s_dec, h31=None, pruned_chars=max(0, len(txt) - len(pruned)),
                     kept_chunks=picked,
                 )
@@ -1276,13 +1289,24 @@ class PreCogKVRuntime:
         user_goal = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
 
         # 1. Large tool output + ready to answer (`chosen == "no_tool"`) -> KV Mapper (structured, or general >= 1600 tok on Spark)
-        #    Guard: if a large non-error tool output just arrived from tool X and Decider tries to re-call X
-        #    solely because preview omitted the middle, never duplicate-call X — route to Mapper directly!
+        #    Guard: only treat re-calling the same tool X as redundant if X was already called >= 2 consecutive times
+        #    (never hijack legitimate 2-entity chains like get_weather(Tokyo) -> get_weather(Paris)!).
         last_tool_name = str(messages[-1].get("name", "")) if (messages and messages[-1].get("role") == "tool") else ""
+        same_tool_streak = 0
+        if last_tool_name:
+            for m in reversed(messages):
+                if m.get("role") == "tool":
+                    if str(m.get("name", "")) == last_tool_name:
+                        same_tool_streak += 1
+                    else:
+                        break
+                elif m.get("role") == "user":
+                    break
         redundant_same_tool = (
             is_mapper_candidate
             and bool(last_tool_name)
             and chosen == last_tool_name
+            and (same_tool_streak >= 2 or last_tool_name == "fetch_document")
             and '"error"' not in last_tool_txt[:400].lower()
         )
         can_map = (

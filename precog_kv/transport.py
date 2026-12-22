@@ -327,7 +327,8 @@ class LlamaEndpoint:
             reasoning_parts: list[str] = []
             tc_by_idx: dict[int, dict[str, Any]] = {}
             usage: dict[str, Any] | None = None
-            finish_reason = "stop"
+            finish_reason = None
+            timings = None
             seen_first_chunk = False
 
             while True:
@@ -350,6 +351,8 @@ class LlamaEndpoint:
                 seen_first_chunk = True
                 if ev.get("usage"):
                     usage = ev["usage"]
+                if ev.get("timings"):
+                    timings = ev["timings"]
                 choices = ev.get("choices") or []
                 if not choices:
                     continue
@@ -379,6 +382,8 @@ class LlamaEndpoint:
                     conn.close()
                     return None, time.monotonic() - t0, True
 
+            if finish_reason is None:
+                raise RuntimeError("Speculative chat closed before its finish reason")
             msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
             if reasoning_parts:
                 msg["reasoning_content"] = "".join(reasoning_parts)
@@ -387,6 +392,7 @@ class LlamaEndpoint:
             out = {
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
                 "usage": usage,
+                "timings": timings,
             }
             return out, time.monotonic() - t0, False
         finally:

@@ -1,5 +1,36 @@
 # PreCogKV benchmarks
 
+## Runtime v1.4.0
+
+Apple Silicon **Dormant-ANE Sidecar** and **Exact-ID Guard** measurements on Mac Studio **M3 Ultra (256 GB, `MTL0`)** and **M2 Ultra (192 GB)** with zero DGX Spark offload. Full methodology, per-model `MLComputePlan` counts, and raw ABBA JSON logs: [docs/ane-sidecar-bench.md](docs/ane-sidecar-bench.md). [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.4.0)
+
+<p align="center">
+  <img src="assets/chart_ane_sidecar_matlab.png" alt="PreCogKV v1.4.0 Apple Silicon Dormant-ANE Sidecar & Exact-ID Guard Benchmark" width="940">
+</p>
+
+### 100%-ANE Latency & Op Placement (`MLComputePlan --strict-ane`)
+
+| Model / Pipeline | Size | ANE Ops (GPU / CPU Fallbacks) | FP32 Cosine | M3 Ultra ANE `p50` | M2 Ultra ANE `p50` |
+|---|---:|---|---:|---:|---:|
+| `v3_qwen4_projector_override_int8` (Split-Fast) | `26.6 MB` | **`99 / 99` (`0 / 0`)** | `0.999078` | **`0.735 ms`** | `0.840 ms` |
+| `v3_qwen4_projector_override_fp16` (Split-Fast) | `53.0 MB` | **`99 / 99` (`0 / 0`)** | `0.999999` | **`0.946 ms`** | `1.132 ms` |
+| `v2_qwen38_projector_override_int8` (Split-Fast) | `28.4 MB` | **`99 / 99` (`0 / 0`)** | `0.999871` | **`0.890 ms`** | `0.935 ms` |
+| `v3_qwen4_mapper_T512_int8` (`NativeMapperV3`) | `144.1 MB` | **`360 / 360` (`0 / 0`)** | `0.999070` | **`21.21 ms`** (`24.1K tok/s`) | `27.38 ms` |
+| **Full 32L `pplx-decider-flash-v1.3` + `OverrideHead`** | `3.59 GB` (`8×4L`) | **`21,047 / 21,047` (`0 / 0`)** | `0.999435` (`s7` logits) | **`241.74 ms`** (`p90 241.96`) | `272.55 ms` |
+
+### Live M3 Ultra Metal GPU ABBA Contention (`OFF → ON → ON → OFF`) & Decision Parity
+
+| Active Metal GPU Workload (`MTL0`) | Continuous ANE Sidecar Stress | Decode `OFF → ON` | Deterministic Prefill TTFT `OFF → ON` | Verdict |
+|---|---|---:|---:|---|
+| `Qwen3.8-122B` (`M3+M2`) | `v2 OverrideHead INT8` (`28.4 MB`, `1,000+ Hz`) | `55.57 → 59.07 tok/s` (`+6.30%`) | `6,349 → 6,337 ms` (`-0.18%`) | **PASS (`0%` loss)** |
+| `Qwen4-35B-A3B` (`Single-Mac MTL0`) | `v3 OverrideHead INT8` (`26.6 MB`, `1,247 Hz`) | `77.21 → 78.79 tok/s` (`+2.05%`) | `5,000.5 → 5,007.1 ms` (`+0.13%`) | **PASS (`0%` loss)** |
+| `Qwen4-35B-A3B` (`Single-Mac MTL0`) | **Full 32L Decider + Proj** (`3.59 GB`, 100% loop) | `79.00 → 76.41 tok/s` (`-3.27%`*) | `4,992.4 → 5,009.3 ms` (**`+0.34%`**) | **PASS (`0.34%` HW contention)** |
+
+- **Live End-to-End Decision Parity (`run_full_ane_pipeline.py` vs live Metal `pplx-decider-flash-v1.3-Q8_0`):** **`6 / 6` exact matches (`0` routing flips)** across tool-routing and reasoning-budget prompts (`kv_finite = True`). Note: on an **idle** M3 Ultra GPU, Metal evaluates short `120`-tok prompts in `~104 ms` vs `241.7 ms` on ANE (`T=256`), whereas ANE runs completely out-of-band (`0.34%` GPU contention, `0 GB` Metal VRAM) while the GPU is busy serving the receiver.
+- **Exact-ID Lexical Guard (`exact_id_guard.py`, `0.04–1.71 µs`):** lifts unseen 1-char decoy Set-1 from `15/16` to **`16/16 (100%)`** and independent Set-2 from `10/16` to **`13/16`** (vs Native `8/16`, **`0` exact-ID regressions**).
+
+---
+
 ## Runtime v1.3.0
 
 These are release measurements from the patched llama.cpp reference setup. The runs used a Mac Studio M3 Ultra receiver, an M2 Ultra worker for the 122B receiver, and an NVIDIA DGX Spark GB10 for CUDA offload. Each comparison below uses its own labeled workload and baseline. [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.3.0)

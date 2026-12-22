@@ -6,6 +6,7 @@ GitHub tags identify versions of the Python runtime. Hugging Face bundle version
 
 | Runtime | Weight bundles reported for this release | What shipped |
 | --- | --- | --- |
+| [v1.4.0](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.4.0) | v2.0, v3.0 | Apple Silicon Dormant-ANE sidecar (`0.735 ms` Split-Fast Steering Projector, 100%-ANE 32L `pplx-decider-flash-v1.3` via exact Euler-Product Gated DeltaNet, `IOSurface` + 4 KiB C/Zig seqlock), `O(1)` Exact-ID lexical guard, and runtime proxy/pruning fixes. |
 | [v1.3.0](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.3.0) | v2.0, v3.0 | On-Spark CUDA Mapper with binary transport, direct CUDA Decider, and the shared-slot/GPU-sampled MTP benchmark path. |
 | [v1.2.1](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.2.1) | v2.0, v3.0 | HTTP keep-alive, first-turn overlap, and restored query suffix for NativeMapperV3. |
 | [v1.2.0](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.2.0) | v3.0 introduced | Qwen4-35B support, NativeMapperV3, overlapped prefill, and reasoning budgets that preserve the rendered prefix. |
@@ -31,9 +32,14 @@ Treat these as patches for compatible engine trees. See [engine build requiremen
 
 ## Unreleased
 
-- Added English guides for engine ports, model adaptation, and Projector and Mapper training.
-- Aligned the package version declaration with runtime v1.3.0 on the default branch and made the import and build metadata use a single value. Updated packaging metadata to declare the Apache-2.0 SPDX identifier.
-- Updated the setup and release documentation with the available engine artifacts and the prerequisites for reproducing the benchmark setup.
+- None yet.
+
+### Shipped in v1.4.0
+- Added `ane_sidecar/` with static-shape CoreML exporters (`export_coreml.py` for 13 v2/v3 Projector & Mapper variants; `export_decider_ane.py` for all 32 layers of `pplx-decider-flash-v1.3` using exact zero-loop `C=16` Euler-Product Gated DeltaNet and `P^2 = P @ (I + P) - P`), Swift `MLComputePlan` + stride-safe `IOSurface` bridge (`ane_bridge.swift`), universal C/C++/Zig/Swift 4 KiB atomic seqlock (`seqlock.h`), end-to-end live Metal parity verifier (`run_full_ane_pipeline.py`), and honest ABBA contention harness (`bench_abba.py`).
+- Added bounded `O(1)` lexical Exact-ID guard (`ane_sidecar/exact_id_guard.py`) routing high-entropy exact-ID / dense-numeric tables to native prefill (`Set-1: 15→16/16`, `Set-2: 10→13/16` vs Native `8/16`, `0` regressions).
+- Hardened `precog_kv/runtime.py`, `proxy.py`, and `transport.py`: restricted aggressive DOM pruning to actual browser snapshots (protecting prose RAG docs), scoped `redundant_same_tool` to `same_tool_streak >= 2` (preserving 2-entity tool chains), forwarded `finish_reason`, `usage`, and `timings` cleanly, and added `max_tokens == 0` prefill passthrough.
+- Added English guides for engine ports, model adaptation, Projector/Mapper training, and the standalone exact-ID stress benchmark (`docs/ane-sidecar-bench.md`, `BENCHMARKS.md#runtime-v140`).
+- Aligned `precog_kv.__version__` (`1.4.0`) and `pyproject.toml` SPDX `Apache-2.0` metadata.
 
 ## Documenting a release
 

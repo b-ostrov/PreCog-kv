@@ -57,6 +57,13 @@ def _normalize_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return norm
 
 
+def _finish_reason(res: dict[str, Any]) -> str:
+    reason = res.get("finish_reason") or "stop"
+    if res.get("calls") and reason == "stop":
+        return "tool_calls"
+    return reason
+
+
 def _build_sse_payload(
     cmpl_id: str,
     created: int,
@@ -105,16 +112,19 @@ def _build_sse_payload(
     spec = res.get("speculative") or {}
     tps = float(spec.get("tok_per_sec") or 0.0)
     timings = {
-        "predicted_per_second": round(tps, 2) if tps > 0 else 0.0,
+        **(res.get("timings") or {}),
         "precog_kv_path": res.get("path"),
         "precog_kv_mapped_tokens": int(res.get("mapped_tokens", 0)),
         "precog_kv_elapsed_s": round(elapsed_s, 3),
     }
+    if tps > 0:
+        timings["predicted_per_second"] = round(tps, 2)
     emit(
         {},
-        finish_reason="tool_calls" if calls else "stop",
+        finish_reason=_finish_reason(res),
         extra={
             "timings": timings,
+            **({"usage": res["usage"]} if res.get("usage") else {}),
             "precog_kv": {
                 "path": res.get("path"),
                 "decider": res.get("decider"),
@@ -204,8 +214,10 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             req = json.loads(raw_body.decode("utf-8"))
             messages = req.get("messages", [])
             tools = req.get("tools")
-            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
-            max_tokens = max(16, min(max_tokens, 2048))
+            requested_limit = req.get("max_tokens")
+            if requested_limit is None:
+                requested_limit = req.get("max_completion_tokens")
+            max_tokens = -1 if requested_limit is None else int(requested_limit)
             want_stream = bool(req.get("stream", False))
 
             # Smart passthrough directly to Main (X-SWAT-Bypass: 1):
@@ -213,7 +225,9 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
             #  - structured output / JSON schema / custom grammar requests
             #  - plain non-tool chats with no tool response to KV-map (preserves native LCP cache & zero overhead)
             passthrough_reason = None
-            if _has_multimodal(messages):
+            if max_tokens == 0:
+                passthrough_reason = "passthrough_prefill"
+            elif _has_multimodal(messages):
                 passthrough_reason = "passthrough_multimodal"
             elif req.get("response_format") or req.get("json_schema") or req.get("grammar"):
                 passthrough_reason = "passthrough_structured_out"
@@ -289,7 +303,7 @@ def make_handler(runtime: PreCogKVRuntime, model_name: str):
                 "choices": [{
                     "index": 0,
                     "message": msg,
-                    "finish_reason": "tool_calls" if res.get("calls") else "stop",
+                    "finish_reason": _finish_reason(res),
                 }],
                 "precog_kv": {
                     "path": path_tag,
