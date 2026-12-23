@@ -16,3 +16,5 @@ ane_sidecar/ane_bridge
 ane_sidecar/models/
 ane_sidecar/models_decider/
 ane_sidecar/models_decider_c/
+
+.agents/
