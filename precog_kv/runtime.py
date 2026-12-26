@@ -208,7 +208,12 @@ class PreCogKVRuntime:
         self.placeholder = "<|im_end|>" * self.k_slots
         self.confidence_threshold = confidence_threshold
         self.respect_reasoning = respect_reasoning
-        self.mapper_tail = int(os.environ.get("PRECOG_V3_MAPPER_TAIL", "0")) if self.is_v3 else mapper_tail
+        cfg = self.bundle["config"]
+        self.mapper_chat_prompt = bool(cfg.get("mapper_chat_prompt", not self.is_v3))
+        self.spark_slot = str(cfg.get("spark_slot", "v3" if self.is_v3 else "v2"))
+        self.mapper_tail = int(cfg["mapper_tail"]) if "mapper_tail" in cfg else (
+            int(os.environ.get("PRECOG_V3_MAPPER_TAIL", "0")) if self.is_v3 else mapper_tail
+        )
         self.n_ctx_pinned = n_ctx_pinned
         self.use_transport_v2 = use_transport_v2
         self.use_single_pass_h31 = use_single_pass_h31
@@ -233,17 +238,19 @@ class PreCogKVRuntime:
         self.enable_dom_pruner = (
             (env_prune.strip().lower() not in ("0", "false", "no", "off"))
             if env_prune is not None
-            else (not self.is_v3)
+            else bool(cfg.get("enable_dom_pruner", not self.is_v3))
         )
         self._par_pool = ThreadPoolExecutor(max_workers=2)
         self.spark_mapper_url = (os.environ.get("PRECOG_SPARK_MAPPER_URL") or "").strip().rstrip("/")
         self._spark_lock = threading.Lock()
         self._spark_conn: http.client.HTTPConnection | None = None
-        # Pre-pack recurrent constants once in RAM for zero-overhead Mapper Transport v2 (v1/v2 only; v3 uses gamma_only)
+        # Pre-pack recurrent constants once in RAM whenever present (Qwen3.8 v2/v3 uses recr+gamma; Qwen4 v3 uses gamma_only)
         self._packed_recr_f16: bytes | None = (
-            None if self.is_v3 else pack_recurrent_buffer(
+            pack_recurrent_buffer(
                 self.bundle["gconv_r"], self.bundle["rs_layers"], self.bundle["s_mean"], conv_only=False, dtype="f16",
             )
+            if (self.bundle.get("gconv_r") is not None and self.bundle.get("s_mean") is not None)
+            else None
         )
         gamma_sig = self.bundle.get("gamma_sig")
         self._recurrent_gamma_b64: str | None = (
@@ -394,7 +401,7 @@ class PreCogKVRuntime:
         host = parsed.hostname or "192.168.100.2"
         port = parsed.port or 18098
         payload = json.dumps({
-            "version": "v3" if self.is_v3 else "v2",
+            "version": self.spark_slot,
             "doc_text": doc_text,
             "user_goal": user_goal,
             "full_doc_tokens": full_doc_tokens,
@@ -460,7 +467,7 @@ class PreCogKVRuntime:
         doc_toks = self.ep.tokenize("main", tool_text)
         begin, _, cnt = align_subsequence(full_toks, doc_toks)
         cnt_map = cnt - self.mapper_tail
-        if begin < 0 or cnt_map < 32 or (self.is_v3 and cnt > 8192):
+        if begin < 0 or cnt_map < 32 or (self.is_v3 and self.mapper_tail == 0 and cnt > 8192):
             return None
 
         # Fast-Path: On-Spark CUDA KV Teleportation Daemon (eliminates 159 MB RPC + 8 disk files!)
@@ -483,19 +490,17 @@ class PreCogKVRuntime:
                         begin=s_begin, count=s_cnt_map, row0=s_begin, file_rows=s_cnt, patch="raw",
                         packed_file="raw_packed.f16", packed_dtype="f16", keep_in_slot=True,
                     )
-                    if self.is_v3:
-                        if self._recurrent_gamma_b64 is not None:
-                            ins_spec["recurrent"] = "gamma"
-                            ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
-                    else:
-                        if self._packed_recr_f16 is not None:
-                            (folder / "raw_recr.f16").write_bytes(self._packed_recr_f16)
-                            ins_spec["recurrent"] = True
-                            ins_spec["recurrent_packed_file"] = "raw_recr.f16"
-                            ins_spec["recurrent_dtype"] = "f16"
-                            ins_spec["verify_recurrent"] = False
+                    if self._packed_recr_f16 is not None:
+                        (folder / "raw_recr.f16").write_bytes(self._packed_recr_f16)
+                        ins_spec["recurrent"] = True
+                        ins_spec["recurrent_packed_file"] = "raw_recr.f16"
+                        ins_spec["recurrent_dtype"] = "f16"
+                        ins_spec["verify_recurrent"] = False
                         if self._recurrent_gamma_b64 is not None:
                             ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
+                    elif self._recurrent_gamma_b64 is not None:
+                        ins_spec["recurrent"] = "gamma"
+                        ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
                     req: dict[str, Any] = dict(
                         id=ident_m, op="generate", prompt=prompt_m, patch="none",
                         tail=min(len(full_toks) - 1, max(32, self.mapper_tail)), replay=1,
@@ -537,13 +542,24 @@ class PreCogKVRuntime:
 
         if self.is_v3:
             # Local fallback path (if Spark Mapper daemon is not configured/reachable)
-            # 1. Decider v1.3 8-layer extraction on raw doc_text (+ optional Question suffix)
             t_d0 = time.monotonic()
-            dec_prompt = (
-                f"{tool_text}\n\nQuestion: {user_goal}"
-                if (self.decider_include_question and user_goal)
-                else tool_text
-            )
+            if self.mapper_chat_prompt:
+                dec_user_msg = (
+                    f"<document>\n{tool_text}\n</document>\nQuestion: {user_goal}"
+                    if (self.decider_include_question and user_goal)
+                    else f"<document>\n{tool_text}\n</document>"
+                )
+                dec_prep = self.ep.swat("dec", dict(op="prepare_chat", chat=dict(
+                    messages=[dict(role="user", content=dec_user_msg)],
+                    temperature=0, chat_template_kwargs=dict(enable_thinking=False),
+                )))
+                dec_prompt = dec_prep["prompt"]
+            else:
+                dec_prompt = (
+                    f"{tool_text}\n\nQuestion: {user_goal}"
+                    if (self.decider_include_question and user_goal)
+                    else tool_text
+                )
             dec_ptoks = self.ep.tokenize("dec", dec_prompt)
             if len(dec_ptoks) > 15800:
                 return None
@@ -560,31 +576,32 @@ class PreCogKVRuntime:
                     hidden_layers=self.dec_layers_v3, dtype="f16", reuse_ctx=True,
                 ))
                 h8_np = np.stack([
-                    np.fromfile(fdec / f"H-{L}.f16", np.float16).reshape(-1, 2560)[db:db + cnt].astype(np.float32)
+                    np.fromfile(fdec / f"H-{L}.f16", np.float16).reshape(-1, 2560)[db:db + cnt_map].astype(np.float32)
                     for L in self.dec_layers_v3
-                ], axis=1)  # [cnt, 8, 2560]
+                ], axis=1)  # [cnt_map, 8, 2560]
             finally:
                 shutil.rmtree(fdec, ignore_errors=True)
             s_dec8 = time.monotonic() - t_d0
 
-            # 2. NativeMapperV3 forward -> pre-RoPE K, V, Idx (10 QSA layers)
+            # 2. NativeMapperV3 forward -> pre-RoPE K, V, Idx
             t_mp0 = time.monotonic()
-            toks_np = np.asarray(full_toks[begin:begin + cnt], dtype=np.int64)
+            toks_np = np.asarray(full_toks[begin:begin + cnt_map], dtype=np.int64)
             with torch.no_grad():
                 h8_t = torch.from_numpy(h8_np).unsqueeze(0).to(self.dev)
                 me_t = torch.from_numpy(np.array(self.main_emb[toks_np], dtype=np.float32) * 16.0).unsqueeze(0).to(self.dev)
                 k_pre, v_pre, idx_pre = self.mapper_v3(h8_t, me_t, consts=self.consts)
-                kp = k_pre[0].reshape(cnt, self.n_qsa, 512).float().cpu().numpy()
-                vp = v_pre[0].reshape(cnt, self.n_qsa, 512).float().cpu().numpy()
+                kp = k_pre[0].reshape(cnt_map, self.n_qsa, 512).float().cpu().numpy()
+                vp = v_pre[0].reshape(cnt_map, self.n_qsa, 512).float().cpu().numpy()
                 kv_np = np.zeros((2 * self.n_qsa, cnt, 512), dtype=np.float32)
-                kv_np[0::2] = kp.transpose(1, 0, 2)
-                kv_np[1::2] = vp.transpose(1, 0, 2)
+                kv_np[0::2, :cnt_map] = kp.transpose(1, 0, 2)
+                kv_np[1::2, :cnt_map] = vp.transpose(1, 0, 2)
                 idx_np = np.zeros((self.n_qsa, cnt, 256), dtype=np.float32)
-                idx_np[:, :, :128] = idx_pre[0].float().cpu().numpy().transpose(1, 0, 2)
+                idx_np[:, :cnt_map, :128] = idx_pre[0].float().cpu().numpy().transpose(1, 0, 2)
+                idx_np[:, :cnt_map, 128:] = self.bundle["idx_tail_mean"][:, None, :]
                 self._sync()
             s_map = time.monotonic() - t_mp0
 
-            # 3. Main KV insert (with optional hybrid mapper_tail replay + zero-payload gamma scaling on 30 GDN layers) + MTP decode
+            # 3. Main KV insert (with optional hybrid mapper_tail replay + recurrent / gamma scaling) + MTP decode
             t_m0 = time.monotonic()
             tensors = prepare_insert_tensors(kv_np, idx_np, begin, qsa_layers=self.qsa_layers)
             ident_m = uuid.uuid4().hex
@@ -596,7 +613,15 @@ class PreCogKVRuntime:
                     begin=begin, count=cnt_map, row0=begin, file_rows=cnt, patch="raw",
                     packed_file="raw_packed.f16", packed_dtype="f16", keep_in_slot=True,
                 )
-                if self._recurrent_gamma_b64 is not None:
+                if self._packed_recr_f16 is not None:
+                    (folder / "raw_recr.f16").write_bytes(self._packed_recr_f16)
+                    ins_spec["recurrent"] = True
+                    ins_spec["recurrent_packed_file"] = "raw_recr.f16"
+                    ins_spec["recurrent_dtype"] = "f16"
+                    ins_spec["verify_recurrent"] = False
+                    if self._recurrent_gamma_b64 is not None:
+                        ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
+                elif self._recurrent_gamma_b64 is not None:
                     ins_spec["recurrent"] = "gamma"
                     ins_spec["recurrent_gamma_b64"] = self._recurrent_gamma_b64
                 req: dict[str, Any] = dict(

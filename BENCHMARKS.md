@@ -1,5 +1,42 @@
 # PreCogKV benchmarks
 
+## Runtime v1.5.0
+
+Unified **`NativeMapperV3-6L`** (`316.7 MB` BF16, [B-ostrov/PreCogKV-Qwen3.8-Next-Flash-Decider-Flash-1.2](https://huggingface.co/B-ostrov/PreCogKV-Qwen3.8-Next-Flash-Decider-Flash-1.2)) evaluated live across both **`llama.cpp`** (`Q8_0` Hadamard KV) and **TensorFold v1.4.10** (`Qwen3.8-Flash-Next-MLX-oQ4-MTP`, Metal `--parallel 2`, pure post-RoPE BF16 `PCKV v1`, [ashhart/TensorFold#12032](https://github.com/ashhart/TensorFold/pull/12032)), plus **Single-Mac Dormant-ANE ABBA contention** against live TensorFold Metal decode. [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.5.0)
+
+<p align="center">
+  <img src="assets/chart_precog_v3_qwen38_matlab.png" alt="PreCogKV v1.5.0 Production Benchmarks: 44Q Unseen Suite, TensorFold v1.4.10 Shootout, and Single-Mac ANE ABBA" width="940">
+</p>
+
+### 1. Live Zero-Overlap Unseen Exact-ID, Long-Table & Multi-Format OOD (`44` Cases, `llama.cpp`, `PRECOG_EXACT_ID_GUARD=0`)
+
+| Model | Set-1 Unseen (`16`) | Set-2 Brand-New (`16`) | Set-2 `8K–12.5K` (`8`) | OOD-12 (`CSV/MD/YAML/logfmt/UUID/RU`) | **Total Live Unseen (`44`)** | Mapper Size |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Native `Qwen3.8-122B` | `13/16` (`81.3%`) | `8/16` (`50.0%`) | `3/8` (`37.5%`) | `2/12` (`16.7%`) | `23/44` (`52.3%`) | — |
+| PreCogKV v2 (`MapperV7`) | `15/16` (`93.8%`) | `10/16` (`62.5%`) | `2/8` (`25.0%`) | `8/12` (`66.7%`) | `33/44` (`75.0%`) | `1.05 GB` |
+| **PreCogKV v3 (`NativeMapperV3-6L`)** | **`16/16` (`100.0%`)** | **`14/16` (`87.5%`)** | **`7/8` (`87.5%`)** | **`11/12` (`91.7%`)** | **`41/44` (`93.2%`)** | **`316.7 MB`** |
+
+### 2. Live TensorFold v1.4.10 Metal Integration (`Qwen3.8-Flash-Next-MLX-oQ4-MTP`, `--parallel 2`, Pure BF16 `PCKV v1`)
+
+- **Exact Round-Trip (`capture -> splice`):** `EXACT_BIT_MATCH=True` on both dense (`1,489` tok; 12-QSA Stage 2B `3.48s → 2.14s`, `1.63×`) and sparse (`4,629` tok, above 2048 QSA transition; 12-QSA Stage 2B `8.73s → 2.19s`, **`3.99×`**) in single-lane and multi-lane `--parallel 2`.
+- **Live 13-Task Unseen Shootout (`3.1K–12.6K` tok):**
+
+| Workload Slice | Tasks | Native TensorFold | **PreCogKV v3 (LAN)** | Parity | Speedup |
+| --- | :---: | ---: | ---: | :---: | :---: |
+| 1-Char Decoy Incidents (`3.2K–12.6K`) | 5 | `122.1s` | **`47.1s`** | `5/5` (`100%`) | **`2.59×`** |
+| Billing Ledgers (`3.9K–7.6K`) | 4 | `88.1s` | **`30.8s`** | `4/4` (`100%`) | **`2.87×`** |
+| OOD (`CSV / YAML / UUID / RU`, `3.1K–6.9K`) | 4 | `63.7s` | **`24.7s`** | `4/4` (`100%`) | **`2.58×`** |
+| **Total (LAN / Est. 100GbE)** | **13** | **`273.9s`** | **`102.6s` (`~79.7s`)** | **`13/13` (`100%`)** | **`2.67×` (`~3.44×`)** |
+
+### 3. Single-Mac Dormant-ANE ABBA Contention vs Live TensorFold v1.4.10 Metal (`M2 Ultra`, `0` GPU / `0` CPU ops)
+
+| Continuous ANE Workload | ANE Ops | ANE `p50` | Decode `OFF → ON` | TTFT `OFF → ON` | Target `< 2%` |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `v2_qwen38_projector_override_int8` (`sidecar-loop`) | `99 / 99` | `0.881 ms` | `62.23 → 63.08 tok/s` (`+1.36%`) | `10,529.9 → 10,586.7 ms` (`+0.54%`) | **PASS** |
+| Full 32L Decider + Qwen3.8 Projector (`chain-loop`, `100%` duty) | `21,146` | `272.93 ms` | `63.03 → 61.85 tok/s` (`-1.87%`) | `10,543.7 → 10,616.0 ms` (`+0.69%`) | **PASS** |
+
+---
+
 ## Runtime v1.4.0
 
 Apple Silicon **Dormant-ANE Sidecar** and **Exact-ID Guard** measurements on Mac Studio **M3 Ultra (256 GB, `MTL0`)** and **M2 Ultra (192 GB)** with zero DGX Spark offload. Full methodology, per-model `MLComputePlan` counts, and raw ABBA JSON logs: [docs/ane-sidecar-bench.md](docs/ane-sidecar-bench.md). [Release notes](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.4.0)

@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import shutil
+import struct
 import threading
 import time
 import urllib.parse
@@ -140,28 +141,36 @@ class SparkMapperEngine:
             gamma_b64 = base64.b64encode(np.ascontiguousarray(g, dtype=np.float32).tobytes()).decode("ascii")
 
         recr_b64: str | None = None
-        if not is_v3 and bundle.get("gconv_r") is not None:
+        if bundle.get("gconv_r") is not None and bundle.get("s_mean") is not None:
             recr_bytes = pack_recurrent_buffer(
                 bundle["gconv_r"], bundle["rs_layers"], bundle["s_mean"], conv_only=False, dtype="f16"
             )
             recr_b64 = base64.b64encode(recr_bytes).decode("ascii")
 
+        use_chat_prompt = bool(cfg.get("mapper_chat_prompt", not is_v3))
+        default_tail = int(cfg["mapper_tail"]) if "mapper_tail" in cfg else (
+            int(os.environ.get("PRECOG_V3_MAPPER_TAIL", "0")) if is_v3 else 256
+        )
+        idx_tail_mean_dev = torch.from_numpy(np.asarray(bundle["idx_tail_mean"], dtype=np.float32)).to(self.dev)
+
         self.slots[tag] = dict(
             is_v3=is_v3,
+            use_chat_prompt=use_chat_prompt,
+            idx_tail_mean=idx_tail_mean_dev,
             bundle=bundle,
             embd=embd,
             dec=LocalLlamaClient(dec_url, self.swat_token),
             qsa_layers=qsa_layers,
             n_qsa=len(qsa_layers),
             dec_layers=dec_layers,
-            mapper_tail=int(os.environ.get("PRECOG_V3_MAPPER_TAIL", "0")) if is_v3 else 256,
+            mapper_tail=default_tail,
             dec_include_q=True,
             gamma_b64=gamma_b64,
             recr_b64=recr_b64,
         )
         print(
-            f"[spark-mapper] loaded {tag} ({'v3 NativeMapperV3' if is_v3 else 'v2 MapperV7'}) "
-            f"n_qsa={len(qsa_layers)} tail={self.slots[tag]['mapper_tail']} in {time.monotonic()-t0:.2f}s",
+            f"[spark-mapper] loaded {tag} ({'NativeMapperV3' if is_v3 else 'v2 MapperV7'}) "
+            f"n_qsa={len(qsa_layers)} tail={default_tail} chat={use_chat_prompt} in {time.monotonic()-t0:.2f}s",
             flush=True,
         )
 
@@ -207,6 +216,145 @@ class SparkMapperEngine:
         idx_cpu = idx_f16.contiguous().cpu()
         return memoryview(kv_cpu.numpy()).cast("B"), memoryview(idx_cpu.numpy()).cast("B")
 
+    @torch.no_grad()
+    def _gpu_rope_pack_pckv_bf16(
+        self,
+        k_layers: torch.Tensor,   # [N_qsa, T, 2, 256] float32 on CUDA
+        v_layers: torch.Tensor,   # [N_qsa, T, 2, 256] float32 on CUDA
+        idx_layers: torch.Tensor, # [N_qsa, T, 128] float32 on CUDA
+        begin: int,
+    ) -> bytes:
+        """Pack post-RoPE K, V, and raw pre-pool indexer keys into TensorFold PCKV v1 pure-BF16 layout (no Hadamard)."""
+        n_qsa, t = k_layers.shape[0], k_layers.shape[1]
+        pos = torch.arange(begin, begin + t, device=self.dev, dtype=torch.float32)
+        th = pos[:, None] * self.rope_freq[None, :]
+        cos = torch.cos(th)[None, :, None, :]
+        sin = torch.sin(th)[None, :, None, :]
+
+        k_rot = k_layers.clone()
+        a = k_layers[..., 0:32]
+        b = k_layers[..., 32:64]
+        k_rot[..., 0:32] = a * cos - b * sin
+        k_rot[..., 32:64] = a * sin + b * cos
+
+        k_h01 = k_rot.permute(0, 2, 1, 3).reshape(n_qsa, 2 * t * 256)
+        v_h01 = v_layers.permute(0, 2, 1, 3).reshape(n_qsa, 2 * t * 256)
+        idx_r = idx_layers[:, :, :128].reshape(n_qsa, t * 128)
+        pckv_u16 = torch.cat([k_h01, v_h01, idx_r], dim=1).to(torch.bfloat16).contiguous().view(torch.uint16).cpu()
+        hdr = struct.pack("<6I40x", 0x564B4350, 1, int(begin), int(t), int(n_qsa), 0)
+        return hdr + pckv_u16.numpy().tobytes()
+
+    def teleport_pckv(
+        self,
+        version: str,
+        doc_text: str,
+        user_goal: str,
+        full_doc_tokens: list[int],
+        begin: int,
+        mapper_tail: int | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Run 4B Decider + NativeMapperV3 on Spark CUDA and return a ready-to-splice TensorFold PCKV v1 BF16 blob."""
+        if version not in self.slots:
+            raise ValueError(f"Unknown or unloaded mapper version: {version}")
+        slot = self.slots[version]
+        if not slot["is_v3"]:
+            raise ValueError(f"Slot {version} is not NativeMapperV3")
+        dec: LocalLlamaClient = slot["dec"]
+        tail_use = slot["mapper_tail"] if mapper_tail is None else int(mapper_tail)
+        cnt = len(full_doc_tokens)
+        cnt_map = cnt - tail_use
+        if cnt_map < 32:
+            raise ValueError(f"cnt_map too small: {cnt_map}")
+
+        t0 = time.monotonic()
+        if not slot["use_chat_prompt"]:
+            dec_prompt = f"{doc_text}\n\nQuestion: {user_goal}" if (slot["dec_include_q"] and user_goal) else doc_text
+        else:
+            dec_user_msg = (
+                f"<document>\n{doc_text}\n</document>\nQuestion: {user_goal}"
+                if (slot["dec_include_q"] and user_goal)
+                else f"<document>\n{doc_text}\n</document>"
+            )
+            dec_prep = dec.swat(dict(op="prepare_chat", chat=dict(
+                messages=[dict(role="user", content=dec_user_msg)],
+                temperature=0, chat_template_kwargs=dict(enable_thinking=False),
+            )))
+            dec_prompt = dec_prep["prompt"]
+
+        dec_ptoks = dec.tokenize(dec_prompt)
+        if len(dec_ptoks) > 15800:
+            raise ValueError(f"Decider prompt too long: {len(dec_ptoks)}")
+        db, _, dc = align_subsequence(dec_ptoks, full_doc_tokens)
+        trim_lo = 0
+        if db < 0 or dc != cnt:
+            if cnt > 64:
+                db2, _, dc2 = align_subsequence(dec_ptoks, full_doc_tokens[2:cnt - 2])
+                if db2 >= 0 and dc2 == cnt - 4:
+                    trim_lo = 2
+                    full_doc_tokens = full_doc_tokens[2:cnt - 2]
+                    begin += 2
+                    cnt -= 4
+                    cnt_map = cnt - tail_use
+                    db, dc = db2, dc2
+            if db < 0 or dc != cnt:
+                raise ValueError(f"Token alignment mismatch: db={db} dc={dc} cnt={cnt}")
+
+        ident = uuid.uuid4().hex
+        fdec = self.swat_dir / ident
+        fdec.mkdir(parents=True, exist_ok=True)
+        try:
+            o_d = dec.swat(dict(
+                id=ident, op="features", prompt=dec_prompt,
+                hidden_layers=slot["dec_layers"], dtype="f16", reuse_ctx=True,
+            ))
+            h_raw = np.stack([
+                np.fromfile(fdec / f"H-{L}.f16", np.float16).reshape(-1, 2560)[db:db + cnt]
+                for L in slot["dec_layers"]
+            ], axis=1)
+        finally:
+            shutil.rmtree(fdec, ignore_errors=True)
+        s_dec8 = time.monotonic() - t0
+
+        t_m0 = time.monotonic()
+        toks_np = np.asarray(full_doc_tokens, dtype=np.int64)
+        me_np = np.array(slot["embd"][toks_np], dtype=np.float32) * 16.0
+        bundle = slot["bundle"]
+        n_qsa = slot["n_qsa"]
+
+        with self._gpu_lock, torch.no_grad():
+            h8_t = torch.from_numpy(h_raw[:cnt_map]).unsqueeze(0).to(self.dev, dtype=torch.float32)
+            me_t = torch.from_numpy(me_np[:cnt_map]).unsqueeze(0).to(self.dev, dtype=torch.float32)
+            if self.dev.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    k_pre, v_pre, idx_pre = bundle["mapper_v3"](h8_t, me_t, consts=bundle["consts"])
+            else:
+                k_pre, v_pre, idx_pre = bundle["mapper_v3"](h8_t, me_t, consts=bundle["consts"])
+            k_l = k_pre[0].float().reshape(cnt_map, n_qsa, 2, 256).permute(1, 0, 2, 3).contiguous()
+            v_l = v_pre[0].float().reshape(cnt_map, n_qsa, 2, 256).permute(1, 0, 2, 3).contiguous()
+            idx_l = idx_pre[0].float().permute(1, 0, 2).contiguous()  # [N_qsa, cnt_map, 128]
+            torch.cuda.synchronize(self.dev)
+            s_map = time.monotonic() - t_m0
+
+            t_p0 = time.monotonic()
+            pckv_bytes = self._gpu_rope_pack_pckv_bf16(k_l, v_l, idx_l, begin)
+            s_pack = time.monotonic() - t_p0
+
+        meta = {
+            "version": version,
+            "format": "pckv_v1_bf16",
+            "begin": begin,
+            "cnt": cnt,
+            "cnt_map": cnt_map,
+            "trim_lo": trim_lo,
+            "bytes": len(pckv_bytes),
+            "s_dec8": round(s_dec8, 4),
+            "s_map": round(s_map, 4),
+            "s_pack": round(s_pack, 4),
+            "s_total": round(time.monotonic() - t0, 4),
+            "ctx_cache_dec": o_d.get("ctx_cache"),
+        }
+        return pckv_bytes, meta
+
     def teleport(
         self,
         version: str,
@@ -229,7 +377,7 @@ class SparkMapperEngine:
 
         t0 = time.monotonic()
         # 1. Tokenize + align + extract 8 layers on LOCAL Spark CUDA llama-server -> /dev/shm RAM-disk!
-        if is_v3:
+        if not slot["use_chat_prompt"]:
             dec_prompt = f"{doc_text}\n\nQuestion: {user_goal}" if (slot["dec_include_q"] and user_goal) else doc_text
         else:
             dec_user_msg = (
@@ -296,14 +444,20 @@ class SparkMapperEngine:
 
         with self._gpu_lock, torch.no_grad():
             if is_v3:
-                h8_t = torch.from_numpy(h_raw).unsqueeze(0).to(self.dev, dtype=torch.float32)
-                me_t = torch.from_numpy(me_np).unsqueeze(0).to(self.dev, dtype=torch.float32)
-                k_pre, v_pre, idx_pre = bundle["mapper_v3"](h8_t, me_t, consts=bundle["consts"])
-                # k_pre, v_pre: [1, T, n_qsa*512] -> [n_qsa, T, 2, 256]
-                k_l = k_pre[0].float().reshape(cnt, n_qsa, 2, 256).permute(1, 0, 2, 3).contiguous()
-                v_l = v_pre[0].float().reshape(cnt, n_qsa, 2, 256).permute(1, 0, 2, 3).contiguous()
+                h8_t = torch.from_numpy(h_raw[:cnt_map]).unsqueeze(0).to(self.dev, dtype=torch.float32)
+                me_t = torch.from_numpy(me_np[:cnt_map]).unsqueeze(0).to(self.dev, dtype=torch.float32)
+                if self.dev.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        k_pre, v_pre, idx_pre = bundle["mapper_v3"](h8_t, me_t, consts=bundle["consts"])
+                else:
+                    k_pre, v_pre, idx_pre = bundle["mapper_v3"](h8_t, me_t, consts=bundle["consts"])
+                k_l = torch.zeros((n_qsa, cnt, 2, 256), device=self.dev, dtype=torch.float32)
+                v_l = torch.zeros((n_qsa, cnt, 2, 256), device=self.dev, dtype=torch.float32)
                 idx_l = torch.zeros((n_qsa, cnt, 256), device=self.dev, dtype=torch.float32)
-                idx_l[:, :, :128] = idx_pre[0].float().permute(1, 0, 2)
+                k_l[:, :cnt_map] = k_pre[0].float().reshape(cnt_map, n_qsa, 2, 256).permute(1, 0, 2, 3)
+                v_l[:, :cnt_map] = v_pre[0].float().reshape(cnt_map, n_qsa, 2, 256).permute(1, 0, 2, 3)
+                idx_l[:, :cnt_map, :128] = idx_pre[0].float().permute(1, 0, 2)
+                idx_l[:, :cnt_map, 128:] = slot["idx_tail_mean"][:, None, :]
             else:
                 x4_t = torch.from_numpy(x4_raw).to(self.dev, dtype=torch.float32)
                 x2_t = torch.from_numpy(x2_raw).to(self.dev, dtype=torch.float32)
@@ -367,7 +521,7 @@ def serve(engine: SparkMapperEngine, host: str, port: int) -> None:
             self.end_headers()
 
         def do_POST(self) -> None:
-            if self.path != "/v1/teleport_kv":
+            if self.path not in ("/v1/teleport_kv", "/v1/teleport_pckv"):
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -376,6 +530,33 @@ def serve(engine: SparkMapperEngine, host: str, port: int) -> None:
             raw = self.rfile.read(n)
             try:
                 req = json.loads(raw.decode("utf-8"))
+                if self.path == "/v1/teleport_pckv":
+                    pckv_bytes, meta = engine.teleport_pckv(
+                        version=req["version"],
+                        doc_text=req["doc_text"],
+                        user_goal=req.get("user_goal", ""),
+                        full_doc_tokens=req["full_doc_tokens"],
+                        begin=int(req["begin"]),
+                        mapper_tail=req.get("mapper_tail"),
+                    )
+                    full_meta_bytes = json.dumps(meta).encode("utf-8")
+                    hdr = len(full_meta_bytes).to_bytes(4, "little")
+                    total_len = len(hdr) + len(full_meta_bytes) + len(pckv_bytes)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(total_len))
+                    self.send_header("X-Teleport-Meta", full_meta_bytes.decode("utf-8")[:512])
+                    self.end_headers()
+                    self.wfile.write(hdr)
+                    self.wfile.write(full_meta_bytes)
+                    self.wfile.write(pckv_bytes)
+                    print(
+                        f"[spark-mapper] PCKV {meta['version']} T={meta['cnt_map']}/{meta['cnt']} -> {meta['bytes']/1e6:.1f}MB "
+                        f"dec8={meta['s_dec8']*1000:.0f}ms map={meta['s_map']*1000:.0f}ms pack={meta['s_pack']*1000:.0f}ms "
+                        f"total={meta['s_total']*1000:.0f}ms",
+                        flush=True,
+                    )
+                    return
                 (kv_mv, idx_mv), meta = engine.teleport(
                     version=req["version"],
                     doc_text=req["doc_text"],

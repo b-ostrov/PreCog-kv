@@ -2,7 +2,7 @@
 
 **Latent KV-cache steering and mapped prefill for language models.**
 
-PreCogKV lets a small sender steer a larger receiver's next action or predict its KV cache for a long input. The reference runtime uses patched **llama.cpp** with published **Qwen** weight bundles, on a single machine or across a cluster.
+PreCogKV lets a small sender steer a larger receiver's next action or predict its KV cache for a long input. The reference runtime supports patched **llama.cpp** (SWAT / Q8_0 Hadamard KV), **TensorFold** (`PCKV v1` pure BF16 Metal splice, [PR #12032](https://github.com/ashhart/TensorFold/pull/12032)), and **single-Mac Apple Silicon ANE** operation (zero external GPU required).
 
 [Run PreCogKV](docs/llama-cpp.md) · [Apple Silicon ANE sidecar](ane_sidecar/README.md) · [Port to another engine](docs/engine-integration.md) · [Train new weights](docs/training.md) · [Releases](CHANGELOG.md)
 
@@ -16,26 +16,30 @@ The **Steering Projector** writes a small block of temporary KV slots to steer t
 
 ## Run the reference implementation
 
-Use the [llama.cpp setup guide](docs/llama-cpp.md) with a compatible patched engine build, or run the [Apple Silicon Dormant-ANE sidecar](ane_sidecar/README.md) on M2/M3 Ultra. The [release matrix](CHANGELOG.md) links runtime tags, engine patches, and Hugging Face bundles. Runtime [v1.4.0](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.4.0) was benchmarked with **v2.0** weights for Qwen3.8 and **v3.0** weights for Qwen4.
+Use the [llama.cpp setup guide](docs/llama-cpp.md) with a compatible patched engine build, connect to **TensorFold** via `precog_kv/tensorfold_bridge.py` (`--decider-mode spark` or single-Mac `--decider-mode ane`), or run the [Apple Silicon Dormant-ANE sidecar](ane_sidecar/README.md) on M2/M3 Ultra. The [release matrix](CHANGELOG.md) links runtime tags, engine patches, and Hugging Face bundles. Runtime [v1.5.0](https://github.com/b-ostrov/PreCog-kv/releases/tag/v1.5.0) ships unified **v3 (`NativeMapperV3-6L`)** weights for [Qwen3.8-Flash-Next](https://huggingface.co/B-ostrov/PreCogKV-Qwen3.8-Next-Flash-Decider-Flash-1.2) alongside **v3.0** weights for [Qwen4-35B-A3B](https://huggingface.co/B-ostrov/PreCogKV-v3.0-Decider4B-v1.3-Qwen4-35B).
 
 ## Reported results
 
-The v1.3.0 release measured end-to-end latency for synthesis over a roughly 2.9K-token input with the Mapper on DGX Spark:
+<p align="center">
+  <img src="assets/chart_precog_v3_qwen38_matlab.png" alt="PreCogKV v3 production benchmarks across llama.cpp 44Q unseen suite, TensorFold v1.4.10 13-task shootout, and Single-Mac ANE ABBA contention" width="840">
+</p>
 
-| Receiver | Native | PreCogKV | Speedup |
+### Unified `NativeMapperV3-6L` (`Qwen3.8-Flash-Next`, `316.7 MB` BF16 — 3.3× smaller than v2)
+
+| Benchmark | Native `Qwen3.8-122B` | PreCogKV v2 (`1.05 GB`) | **PreCogKV v3 (`316.7 MB`)** |
 | --- | ---: | ---: | ---: |
-| Qwen3.8-122B | 7.05 s | 3.18 s | **2.22×** |
-| Qwen4-35B-A3B | 3.72 s | 2.57 s | **1.45×** |
+| Unseen 0%-overlap stress suite (`44` cases, `llama.cpp`, no guard) | `23/44` (`52.3%`) | `33/44` (`75.0%`) | **`41/44` (`93.2%`, `+40.9 pp`)** |
+| Live TensorFold v1.4.10 Metal shootout (`13` unseen tasks, `3.1K–12.6K` tok) | `13/13` · `273.9s` | — | **`13/13` · `102.6s` (`2.67×` LAN / `~3.44×` 100GbE)** |
 
-The v1.4.0 release adds a 100%-ANE Apple Silicon sidecar (`0` GPU / `0` CPU compute fallbacks via `MLComputePlan`) verified on M3 Ultra alongside live `Qwen4-35B-A3B` Metal decode:
+### Single-Mac Apple Silicon Dormant-ANE Sidecar (`0` GPU / `0` CPU ops)
 
-| ANE Component (M3 Ultra) | Placement | p50 Latency | Live Metal GPU Contention |
+| Target Engine & ANE Component | Placement | p50 Latency | Live Metal ABBA Delta (`OFF → ON`) |
 | --- | --- | ---: | ---: |
-| Steering Projector (`OverrideHead` W8A16, `26.6 MB`) | `99 / 99` ANE ops | **`0.735 ms`** | `+0.13%` TTFT (`0%` decode loss) |
-| Full 32L Gatekeeper (`pplx-decider-flash-v1.3`, `3.59 GB`) + Projector | `21,047 / 21,047` ANE ops | **`241.7 ms`** (`0` flips) | `+0.34%` prefill (continuous loop) |
-| Chunked KV Mapper (`NativeMapperV3` `T=512`, `144 MB`) | `360 / 360` ANE ops | **`21.2 ms`** (`24.1K tok/s`) | One-shot burst recommended |
+| TensorFold v1.4.10 (`Qwen3.8`) · Projector `sidecar-loop` | `99 / 99` ANE ops | **`0.881 ms`** | Decode **`+1.36%`**, TTFT **`+0.54%`** |
+| TensorFold v1.4.10 (`Qwen3.8`) · Full 32L Decider + Proj (`100%` loop) | `21,146` ANE ops | **`272.9 ms`** | Decode **`-1.87%`**, TTFT **`+0.69%`** |
+| `llama.cpp` (`Qwen4-35B-A3B`) · Projector `sidecar-loop` (M3 Ultra) | `99 / 99` ANE ops | **`0.735 ms`** | Decode **`+2.05%`**, TTFT **`+0.13%`** |
 
-[Benchmark workloads, baselines, and ANE ABBA results](BENCHMARKS.md#runtime-v140) · [Full ANE sidecar report](docs/ane-sidecar-bench.md)
+[Benchmark workloads, baselines, and ABBA results](BENCHMARKS.md#runtime-v150) · [Full ANE sidecar report](docs/ane-sidecar-bench.md)
 
 ## Extend PreCogKV
 

@@ -430,6 +430,128 @@ func runChain(decDir: String, projPath: String, seqLen: Int, iters: Int, duratio
     print(String(data: jd, encoding: .utf8)!)
 }
 
+// MARK: - 6. Persistent Single-Mac ANE Decider Pipe (stdin JSON -> stdout logits, 0 GPU ops)
+func runDeciderPipe(decDir: String, seqLen: Int) throws {
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .cpuAndNeuralEngine
+
+    var stages: [MLModel] = []
+    for s in 0..<8 {
+        let l0 = s * 4
+        let l1 = (s + 1) * 4
+        let pkg = "\(decDir)/decider_v13_s\(s)_L\(l0)_\(l1)_T\(seqLen)_int8.mlpackage"
+        let cUrl = try compileModelIfNeeded(pkg)
+        stages.append(try MLModel(contentsOf: cUrl, configuration: cfg))
+    }
+
+    let hArr = try MLMultiArray(shape: [1, NSNumber(value: seqLen), 2560], dataType: .float16)
+    let validArr = try MLMultiArray(shape: [1, NSNumber(value: seqLen), 1], dataType: .float16)
+    let biasArr = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: seqLen)], dataType: .float16)
+    let f16One = Float16(1.0).bitPattern
+    let f16Zero = Float16(0.0).bitPattern
+    let f16Neg = Float16(-10000.0).bitPattern
+
+    // Warmup 1 pass
+    let warmProv = try MLDictionaryFeatureProvider(dictionary: [
+        "h_in": MLFeatureValue(multiArray: hArr),
+        "valid_1d": MLFeatureValue(multiArray: validArr),
+        "attn_bias": MLFeatureValue(multiArray: biasArr),
+    ])
+    var curW: MLFeatureValue = MLFeatureValue(multiArray: hArr)
+    for st in stages {
+        let p = try MLDictionaryFeatureProvider(dictionary: [
+            "h_in": curW,
+            "valid_1d": warmProv.featureValue(for: "valid_1d")!,
+            "attn_bias": warmProv.featureValue(for: "attn_bias")!,
+        ])
+        curW = (try st.prediction(from: p)).featureValue(for: "h_out")!
+    }
+
+    print("{\"ready\":true}")
+    fflush(stdout)
+
+    let hBytesExpected = seqLen * 2560 * 2
+    while let line = readLine() {
+        guard let reqData = line.data(using: .utf8),
+              let req = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any],
+              let hPath = req["h_in_path"] as? String,
+              let nReal = req["n_real"] as? Int,
+              let nOpts = req["n_opts"] as? Int else {
+            print("{\"error\":\"bad_request\"}")
+            fflush(stdout)
+            continue
+        }
+        let raw = try Data(contentsOf: URL(fileURLWithPath: hPath))
+        if raw.count < hBytesExpected {
+            print("{\"error\":\"short_h_in\"}")
+            fflush(stdout)
+            continue
+        }
+        raw.withUnsafeBytes { src in
+            memcpy(hArr.dataPointer, src.baseAddress!, hBytesExpected)
+        }
+        let vPtr = validArr.dataPointer.assumingMemoryBound(to: UInt16.self)
+        let bPtr = biasArr.dataPointer.assumingMemoryBound(to: UInt16.self)
+        let clampedReal = max(1, min(seqLen, nReal))
+        for t in 0..<seqLen {
+            vPtr[t] = t < clampedReal ? f16One : f16Zero
+            bPtr[t] = t < clampedReal ? f16Zero : f16Neg
+        }
+
+        let t0 = nowNs()
+        var curH = MLFeatureValue(multiArray: hArr)
+        let vVal = MLFeatureValue(multiArray: validArr)
+        let bVal = MLFeatureValue(multiArray: biasArr)
+        var lastLogits: MLMultiArray? = nil
+        for (idx, st) in stages.enumerated() {
+            let p = try MLDictionaryFeatureProvider(dictionary: [
+                "h_in": curH,
+                "valid_1d": vVal,
+                "attn_bias": bVal,
+            ])
+            let out = try st.prediction(from: p)
+            curH = out.featureValue(for: "h_out")!
+            if idx == 7 {
+                lastLogits = out.featureValue(for: "logits")?.multiArrayValue
+            }
+        }
+        let decMs = Double(nowNs() - t0) / 1_000_000.0
+
+        var outMulti: [[Double]] = []
+        if let lg = lastLogits {
+            let strideT = lg.strides[1].intValue
+            let strideV = lg.strides[2].intValue
+            let readouts: [[String: Int]]
+            if let ro = req["readouts"] as? [[String: Int]], !ro.isEmpty {
+                readouts = ro
+            } else {
+                readouts = [["idx": clampedReal - 1, "n_opts": nOpts]]
+            }
+            for item in readouts {
+                let mIdx = max(0, min(seqLen - 1, item["idx"] ?? (clampedReal - 1)))
+                let cnt = item["n_opts"] ?? nOpts
+                var row: [Double] = []
+                if lg.dataType == .float16 {
+                    let p16 = lg.dataPointer.assumingMemoryBound(to: Float16.self)
+                    for k in 0..<cnt { row.append(Double(p16[mIdx * strideT + k * strideV])) }
+                } else {
+                    let p32 = lg.dataPointer.assumingMemoryBound(to: Float.self)
+                    for k in 0..<cnt { row.append(Double(p32[mIdx * strideT + k * strideV])) }
+                }
+                outMulti.append(row)
+            }
+        }
+        let resp: [String: Any] = [
+            "logits": outMulti.first ?? [],
+            "multi_logits": outMulti,
+            "decider_ane_ms": round(decMs * 100.0) / 100.0,
+        ]
+        let jd = try JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys])
+        print(String(data: jd, encoding: .utf8)!)
+        fflush(stdout)
+    }
+}
+
 // MARK: - CLI Entrypoint
 let args = CommandLine.arguments
 if args.count < 3 {
@@ -483,6 +605,8 @@ Task {
             try runChain(decDir: modelPath, projPath: projPathArg, seqLen: seqLenArg, iters: iters, durationSec: 0)
         } else if cmd == "chain-loop" {
             try runChain(decDir: modelPath, projPath: projPathArg, seqLen: seqLenArg, iters: 0, durationSec: duration)
+        } else if cmd == "decider-pipe" {
+            try runDeciderPipe(decDir: modelPath, seqLen: seqLenArg)
         } else {
             let compiled = try compileModelIfNeeded(modelPath)
             switch cmd {

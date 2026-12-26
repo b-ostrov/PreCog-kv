@@ -573,7 +573,7 @@ def load_precog_bundle(model_dir: str | Path, device: str = "auto") -> dict[str,
     raw_consts = load_file(str(p / files["consts"]))
     consts = {k: raw_consts[k].float().to(device) for k in ("kv_mean", "kv_std", "idx_mean", "idx_std")}
 
-    # Native PreCogKV v3 path (Qwen4-35B-A3B + pplx-decider-flash-v1.3)
+    # Native PreCogKV v3 path (unified NativeMapperV3 for both Qwen3.8-122B and Qwen4-35B-A3B)
     if cfg.get("mapper_arch") == "native_v3" or "mapper_v3" in files:
         mapper_v3 = NativeMapperV3(**comps["mapper_v3"])
         m_sd = {k: v.float() for k, v in load_file(str(p / files["mapper_v3"])).items()}
@@ -581,6 +581,19 @@ def load_precog_bundle(model_dir: str | Path, device: str = "auto") -> dict[str,
         mapper_v3 = mapper_v3.to(device).eval()
         gamma_sig = mapper_v3.gamma().detach().float().cpu().numpy()
         n_qsa = int(comps["projector"]["n_qsa_layers"])
+        idx_tail_mean = (
+            raw_consts["idx_mean"][:, 128:].float().cpu().numpy()
+            if ("idx_mean" in raw_consts and raw_consts["idx_mean"].shape[-1] >= 256)
+            else np.zeros((n_qsa, 128), dtype=np.float32)
+        )
+        if "rs_layers" in raw_consts and "recurrent_s_mean" in raw_consts:
+            rs_layers = [int(x) for x in raw_consts["rs_layers"].tolist()]
+            s_mean = raw_consts["recurrent_s_mean"].float().cpu().numpy()
+            gconv_r = {L: raw_consts[f"generic_conv_RS_R-{L}"].float().cpu().numpy() for L in rs_layers}
+        else:
+            rs_layers = [int(x) for x in cfg.get("rs_layers", [])]
+            s_mean = None
+            gconv_r = None
         return dict(
             device=device,
             config=cfg,
@@ -591,10 +604,10 @@ def load_precog_bundle(model_dir: str | Path, device: str = "auto") -> dict[str,
             vhead=None,
             idxhead=None,
             consts=consts,
-            idx_tail_mean=np.zeros((n_qsa, 128), dtype=np.float32),
-            rs_layers=[int(x) for x in cfg.get("rs_layers", [])],
-            s_mean=None,
-            gconv_r=None,
+            idx_tail_mean=idx_tail_mean,
+            rs_layers=rs_layers,
+            s_mean=s_mean,
+            gconv_r=gconv_r,
             gamma_sig=gamma_sig,
         )
 
