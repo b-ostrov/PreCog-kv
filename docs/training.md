@@ -1,5 +1,7 @@
 # Train a PreCogKV Projector and Mapper
 
+> **Using a coding agent (Antigravity, Claude Code, Codex, Cursor)?** Load the self-contained production skill at [skills/precog-kv-training/SKILL.md](../skills/precog-kv-training/SKILL.md) (with deep playbooks for `NativeMapperV3` + `LLA` + `SimPO/QAT`, non-lexical Projector + 100%-ANE export, and memory hygiene/evaluation).
+
 The Projector and Mapper are trained separately for a sender/receiver pair. The Projector learns a short attention-cache intervention for a decision. The Mapper learns a document-length cache approximation. The public repository contains the [runtime model definitions](../precog_kv/models.py) and [weight bundles](../CHANGELOG.md#weight-bundles). This guide describes the capture and training workflow for contributors implementing a trainer for a new pair.
 
 ## Stage 0 · Capture teacher targets

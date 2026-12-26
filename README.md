@@ -4,7 +4,7 @@
 
 PreCogKV lets a small sender steer a larger receiver's next action or predict its KV cache for a long input. The reference runtime supports patched **llama.cpp** (SWAT / Q8_0 Hadamard KV), **TensorFold** (`PCKV v1` pure BF16 Metal splice, [PR #12032](https://github.com/ashhart/TensorFold/pull/12032)), and **single-Mac Apple Silicon ANE** operation (zero external GPU required).
 
-[Run PreCogKV](docs/llama-cpp.md) · [Apple Silicon ANE sidecar](ane_sidecar/README.md) · [Port to another engine](docs/engine-integration.md) · [Train new weights](docs/training.md) · [Releases](CHANGELOG.md)
+[Run PreCogKV](docs/llama-cpp.md) · [Apple Silicon ANE sidecar](ane_sidecar/README.md) · [Port to another engine](docs/engine-integration.md) · [Train new weights](docs/training.md) · [Training Agent Skill](skills/precog-kv-training/SKILL.md) · [Releases](CHANGELOG.md)
 
 ## How it works
 
@@ -45,7 +45,7 @@ Use the [llama.cpp setup guide](docs/llama-cpp.md) with a compatible patched eng
 
 - **Integrate an engine.** Validate cache insertion, sparse indexes, and cache ownership. The guide covers the llama.cpp reference and proposes integration points for vLLM, SGLang, and MLX. [Engine integration](docs/engine-integration.md)
 - **Adapt a model pair.** Inspect the receiver's cache geometry and choose a sender and alignment strategy. The guide covers Qwen and proposed ports for DeepSeek, GLM, and Inkling. [Model adaptation](docs/model-adaptation.md)
-- **Train the Projector and Mapper.** Capture teacher tensors, tune against receiver outputs, and evaluate on-policy distillation for exact tool calls. [Training workflow](docs/training.md)
+- **Train the Projector and Mapper.** Capture teacher tensors, tune against receiver outputs, and evaluate on-policy distillation for exact tool calls. [Training workflow](docs/training.md) · [Agent Skill (`skills/precog-kv-training`)](skills/precog-kv-training/SKILL.md) — ready to load into Antigravity, Claude Code, Codex, or Cursor (`cp -r skills/precog-kv-training ~/.agents/skills/`).
 
 ```mermaid
 flowchart TD
